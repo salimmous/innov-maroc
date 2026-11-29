@@ -1,0 +1,93 @@
+import { Body, Controller, Get, Post, Req, UseGuards } from '@nestjs/common';
+import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
+import { Request } from 'express';
+import { AuthService } from './auth.service';
+import {
+  ChangePasswordDto,
+  LoginDto,
+  RefreshTokenDto,
+  VerifyMfaDto,
+} from './dto/auth.dto';
+import {
+  AuthenticatedUser,
+  CurrentUser,
+  Public,
+} from '../../common/decorators/auth.decorators';
+import { JwtAuthGuard } from '../../common/guards/rbac.guards';
+
+@ApiTags('Auth')
+@UseGuards(JwtAuthGuard)
+@Controller('auth')
+export class AuthController {
+  constructor(private readonly authService: AuthService) {}
+
+  @Public()
+  @Post('login')
+  @ApiOperation({ summary: 'Authenticate user with email, password, and optional TOTP MFA' })
+  login(@Body() dto: LoginDto, @Req() req: Request) {
+    return this.authService.login(
+      dto,
+      req.ip,
+      req.headers['user-agent'] as string | undefined,
+    );
+  }
+
+  @Public()
+  @Post('refresh')
+  @ApiOperation({ summary: 'Rotate refresh token and issue new access token' })
+  refresh(@Body() dto: RefreshTokenDto, @Req() req: Request) {
+    return this.authService.refresh(
+      dto.refreshToken,
+      req.ip,
+      req.headers['user-agent'] as string | undefined,
+    );
+  }
+
+  @ApiBearerAuth()
+  @Post('logout')
+  @ApiOperation({ summary: 'Revoke active refresh session' })
+  logout(
+    @Body() body: { refreshToken?: string },
+    @CurrentUser() user: AuthenticatedUser,
+  ) {
+    return this.authService.logout(body?.refreshToken, user.id);
+  }
+
+  @ApiBearerAuth()
+  @Get('me')
+  @ApiOperation({ summary: 'Return authenticated user profile, roles, and permissions' })
+  me(@CurrentUser() user: AuthenticatedUser) {
+    return this.authService.getProfile(user.id);
+  }
+
+  @ApiBearerAuth()
+  @Post('mfa/setup')
+  @ApiOperation({ summary: 'Generate TOTP MFA secret and otpauth URI' })
+  setupMfa(@CurrentUser() user: AuthenticatedUser) {
+    return this.authService.setupMfa(user.id);
+  }
+
+  @ApiBearerAuth()
+  @Post('mfa/enable')
+  @ApiOperation({ summary: 'Verify TOTP code and enable MFA on account' })
+  enableMfa(@CurrentUser() user: AuthenticatedUser, @Body() dto: VerifyMfaDto) {
+    return this.authService.enableMfa(user.id, dto.code);
+  }
+
+  @ApiBearerAuth()
+  @Post('mfa/disable')
+  @ApiOperation({ summary: 'Verify TOTP code and disable MFA on account' })
+  disableMfa(@CurrentUser() user: AuthenticatedUser, @Body() dto: VerifyMfaDto) {
+    return this.authService.disableMfa(user.id, dto.code);
+  }
+
+  @ApiBearerAuth()
+  @Post('password/change')
+  @ApiOperation({ summary: 'Change user password and revoke prior refresh tokens' })
+  changePassword(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() dto: ChangePasswordDto,
+  ) {
+    return this.authService.changePassword(user.id, dto);
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "name": "innov-maroc-business-os",
+  "version": "1.0.0",
+  "private": true,
+  "description": "INNOV MAROC Enterprise Business Operating System - CRM, Training ERP, Commercial Finance, Unified Communications, AI Orchestrator & Automations",
+  "packageManager": "pnpm@10.7.0",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "dev": "pnpm --parallel -r dev",
+    "dev:api": "pnpm --filter @innov/api dev",
+    "dev:web": "pnpm --filter @innov/web dev",
+    "build": "pnpm --filter @innov/api build && pnpm --filter @innov/web build",
+    "start:api": "pnpm --filter @innov/api start:prod",
+    "start:web": "pnpm --filter @innov/web start",
+    "db:generate": "pnpm --filter @innov/api prisma:generate",
+    "db:migrate": "pnpm --filter @innov/api prisma:migrate:deploy",
+    "db:seed": "pnpm --filter @innov/api prisma:seed",
+    "test": "pnpm --filter @innov/api test && pnpm --filter @innov/web test",
+    "test:e2e": "pnpm --filter @innov/api test:e2e",
+    "typecheck": "pnpm --filter @innov/api typecheck && pnpm --filter @innov/web typecheck",
+    "lint": "pnpm -r lint"
+  }
+}
