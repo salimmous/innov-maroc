@@ -2,8 +2,8 @@
 
 ## Overview
 - **Engine**: PostgreSQL `16` + Prisma ORM (`6.5.0`)
-- **Migrations**: 6 deterministic SQL migrations (`20261128205328_init_innov_maroc_os` through `20261130001819_additive_indexes_and_native_outbox`)
-- **Total Database Footprint**: **111 Prisma models (`112` physical tables including `_prisma_migrations`)** with UUID v4 primary keys, foreign-key constraints, composite indexes, and `deleted_at` soft-delete protection on core records. Notice detailed table inventory and migration ledger in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+- **Migrations**: 7 deterministic SQL migrations (`20261128205328_init_innov_maroc_os` through `20261130020500_enterprise_hardening_locks_auth_indexes`)
+- **Total Database Footprint**: **113 Prisma models (`114` physical tables including `_prisma_migrations`)** with UUID v4 primary keys, foreign-key constraints, composite indexes, and `deleted_at` soft-delete protection on core records. Full current schema details are in [docs/DATABASE_SCHEMA.md](docs/DATABASE_SCHEMA.md).
 
 ## Core Entity Relationship Spine
 

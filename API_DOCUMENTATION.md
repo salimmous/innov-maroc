@@ -1,5 +1,7 @@
 # INNOV MAROC Business OS - Complete API Documentation
 
+> Authoritative enterprise specification in [docs/API_DOCUMENTATION.md](docs/API_DOCUMENTATION.md).
+
 ## Conventions
 - **Base Prefix**: `/api/v1` | **OpenAPI / Swagger**: `http://localhost:4000/api/docs`
 - **Staff Auth**: `Authorization: Bearer <jwt>` + RBAC `@RequirePermissions(...)`

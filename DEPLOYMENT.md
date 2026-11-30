@@ -13,7 +13,7 @@ Copy `.env.example` to `.env` and populate strong random values before launching
 
 ## 3. Zero-Downtime Migration & Startup Sequence
 ```bash
-# 1. Apply committed Prisma migrations without resetting data (6 migrations)
+# 1. Apply committed Prisma migrations without resetting data (7 migrations)
 pnpm --filter @innov/api prisma:migrate:deploy
 
 # 2. Seed system roles, permissions, 3 poles, 46 categories, 1,150 programmes, 24 AI agents (7 core workforce) & 9 workflows (idempotent)

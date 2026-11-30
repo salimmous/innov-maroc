@@ -1,30 +1,34 @@
-# INNOV MAROC OS - Native Automation Engine
+# INNOV MAROC OS — Native Automation Engine
 
-INNOV MAROC OS executes all event orchestration, retries, delayed timers, conditional branching, and approvals natively using NestJS, Prisma/PostgreSQL, and BullMQ. External `n8n` tooling has been completely removed.
+INNOV MAROC OS executes all event orchestration, retries, delayed timers, conditional branching, approvals, and background queues **100% natively** using NestJS, Prisma/PostgreSQL, and BullMQ. External `n8n` dependencies and adapters have been completely removed.
+
+---
 
 ## 1. Architecture & Event Flow
-1. **Transactional Outbox (`OutboxService` in `apps/api/src/modules/jobs/outbox.service.ts`)**:
-   - Domain mutations enqueue events (`idempotencyKey`, `destination = 'NATIVE_AUTOMATION'`, `status = 'PENDING'`) atomically inside PostgreSQL transactions.
-   - `scheduledDispatch()` runs every `30s`, recovers stale `PROCESSING` locks older than 5 minutes, claims due rows atomically (`updateMany`), and dispatches to registered in-process subscribers (`registerSubscriber`) or optional `EXTERNAL_WEBHOOK` targets when `OUTBOUND_WEBHOOK_BASE_URL` is configured.
-   - Failures apply exponential backoff up to `maxRetries`, transitioning exhausted events to `DEAD_LETTER` (`POST /api/v1/integrations/outbox/:id/replay` for manual replay).
-2. **Background Queue (`JobsService` in `apps/api/src/modules/jobs/jobs.module.ts`)**:
-   - Connects to Redis/BullMQ when `REDIS_ENABLED=true`, creating one dedicated duplicated `IORedis` connection per BullMQ `Worker` and binding handlers registered before or after initialization.
-   - Synchronizes BullMQ `ACTIVE`, `COMPLETED`, `RETRY_SCHEDULED`, and `DEAD_LETTER` transitions to `background_jobs`.
-   - Degrades cleanly to PostgreSQL polling when Redis is unavailable (`pollDueDatabaseJobs()` with stale `ACTIVE` >5 min recovery and atomic claims). Missing handlers raise explicit errors rather than marking `COMPLETED`.
 
-## 2. Workflow Orchestrator (`AutomationsService`)
-- **Subscriptions & Delay Handler (`OnModuleInit`)**:
-  - Registers `automations-delayed:delayed-workflow-step` on `JobsService` to resume delayed workflows idempotently.
-  - Registers Outbox subscriber for `LEAD_CREATED` events (`NEW_WEBSITE_LEAD` / `NEW_LEAD`).
-- **Atomic Event Locking**: `triggerEvent` acquires conditional locks on `automation_events` only when unlocked or expired.
-- **Step Idempotency & `DELAY`**:
-  - Each step writes deterministic keys (`main:<idx>:<type>`, `branch:<bIdx>:<idx>:<type>`) to `stepLogsJson` and persists incrementally.
-  - On `DELAY`, execution transitions to `PENDING`, schedules the delayed background job with `resumeFromIndex = i + 1`, and halts remaining steps until resumed.
-- **Centralized Action Registry, Timeouts & Parallel Branches**: `WORKFLOW_ACTION_REGISTRY` (`GET /automations/action-registry`) validates every action before execution, enforces workflow allowlists (`escalationConfigJson.allowedActions`) and actor `requiredPermission` bounds, rejects unapproved `SEND_APPROVED_MESSAGE`, enforces per-action `timeoutMs` limits, records `AUTOMATION_ACTION_EXECUTED` audit logs, and supports parallel conditional branches (`escalationConfigJson.parallelBranches === true`).
-- **Operators & Controls**:
-  - `evaluateConditions` supports `AND` / `OR` logic, nested dot-path lookup, and `exists`, `equals`, `not_equals`, `contains`, `not_contains`, `in`, `gt`, `lt`.
-  - `SEND_APPROVED_MESSAGE` verifies human approval and suppression lists before live SMTP sending (`nodemailer`) or returns `AWAITING_PROVIDER_CREDENTIALS`.
-  - `ADD_MARKETING_SEGMENT` enforces consent & suppression rules and appends non-duplicate contact references to `marketing_segments.filter_criteria_json`.
-  - Endpoints: `GET /automations/workflows`, `POST /automations/workflows/validate`, `POST /automations/workflows`, `PATCH /automations/workflows/:id`, `PATCH /automations/workflows/:id/toggle`, `POST /automations/workflows/:id/test`, `GET /automations/metrics`, `GET /automations/executions`, `POST /automations/executions/:id/(approve|pause|resume|replay|cancel)`.
-- **Frontend Builder (`apps/web/src/app/(workspace)/automations/page.tsx`)**:
-  - Interactive node graph preview, workflow creation/editing modal with ordered steps, configurable `DELAY` minutes, conditional branches, role-based approval selector, graph validator, metrics cards, step-log inspector, and `ConfirmDialog` for execution cancellation.
+1. **Transactional Outbox (`OutboxService` — `apps/api/src/modules/jobs/outbox.service.ts`)**:
+   - Domain mutations enqueue outbox events (`idempotencyKey`, `destination = 'NATIVE_AUTOMATION'`, `status = 'PENDING'`) atomically inside PostgreSQL transactions (`enqueue(..., tx)`).
+   - `scheduledDispatch()` (`EVERY_30_SECONDS`) recovers stale `PROCESSING` locks older than 5 minutes, claims due rows using `FOR UPDATE SKIP LOCKED`, and fans out to **all 17 registered `AutomationTriggerType` Outbox subscribers** in `AutomationsService` or signed `EXTERNAL_WEBHOOK` endpoints (with SSRF private-IP blocking).
+   - Failed dispatches apply exponential backoff up to `maxRetries` and move exhausted rows to `DEAD_LETTER` (`POST /api/v1/integrations/outbox/:id/replay`).
+
+2. **Durable Background Queue (`JobsService` — `apps/api/src/modules/jobs/jobs.module.ts`)**:
+   - Connects to Redis/BullMQ when `REDIS_ENABLED=true` with duplicated `IORedis` worker connections and safe UUID validation on custom `jobId` lookups (preventing `P2023`).
+   - Degrades seamlessly to PostgreSQL `pollDueDatabaseJobs()` with `$executeRaw` atomic stale-job & poison-pill DLQ recovery when Redis is disabled or unavailable locally.
+
+---
+
+## 2. Hardened Workflow Orchestrator (`AutomationsService` — `apps/api/src/modules/automations/automations.module.ts`)
+
+- **All 17 Canonical Triggers**: `NEW_LEAD`, `NEW_WEBSITE_LEAD`, `INCOMING_EMAIL`, `INCOMING_WHATSAPP`, `NEW_FACEBOOK_LEAD`, `APPOINTMENT_REQUEST`, `APPOINTMENT_CONFIRMED`, `CUSTOMER_REPLY`, `QUOTATION_SENT`, `PAYMENT_RECEIVED`, `INVOICE_OVERDUE`, `TRAINING_APPROACHING`, `REGISTRATION_CONFIRMED`, `TRAINING_COMPLETED`, `CUSTOMER_INACTIVE`, `SUPPORT_TICKET_CREATED`, `CONTRACT_EXPIRING`.
+- **Scheduled Triggers**: Background `@Cron` sweeps emit `INVOICE_OVERDUE` (`FinanceService`), `TRAINING_APPROACHING` (`TrainingService`), `CUSTOMER_INACTIVE` / `CONTRACT_EXPIRING` (`IdentityService`), overdue task escalation (`TasksService`), and `SCHEDULED` campaign dispatches (`MarketingService`).
+- **Concurrency, Locks, Versioning & Crash Recovery**:
+  - Atomic `AutomationEvent` claim + `P2002` idempotent execution creation (`createExecutionIdempotent`) + execution lease (`lockOwner`, `lockedUntil`).
+  - Every workflow save records immutable `AutomationWorkflowVersion` snapshots (`GET /automations/workflows/:id/versions`) and pins active runs to `workflowVersion`.
+  - `@Cron` `recoverStaleExecutions()` recovers stalled `RUNNING` executions automatically; execution depth limit (`> 5`) prevents cyclic recursion loops.
+- **Security & State Machine Enforcement**:
+  - Untrusted caller payloads strip internal keys (`_authContext`, `actorPermissions`, `approved`, `actorUserId`); `SEND_APPROVED_MESSAGE` never trusts `payload.approved === true`.
+  - Centralized `WORKFLOW_ACTION_REGISTRY` (`GET /automations/action-registry`) validates caller/owner RBAC (`deny-by-default`), action timeouts, and audit logging.
+  - Strict transitions: `approveAndResume` requires matching `approvalRoleCode`; `rejectExecution` locks execution to `REJECTED` (non-replayable); `pauseExecution` rejects `WAITING_APPROVAL`; `resumeExecution` requires prior `approvedById` when `requiresApproval === true`; `cancelExecution` atomically cancels pending `BackgroundJob` timers.
+  - Condition evaluator (`evaluateConditions`) blocks prototype-pollution keys (`__proto__`, `constructor`, `prototype`) and prevents coercing `null`/`""` values to `0`.
+- **Workflow Builder Studio (`apps/web/src/app/(workspace)/automations/page.tsx`)**:
+  - Displays all `17` trigger types, real seeded `ROLE_MATRIX` approver roles (`SUPER_ADMIN`, `COMPANY_OWNER`, `ADMINISTRATOR`, `MANAGER`, `FINANCE`, `COMMERCIAL`, `TRAINING_MANAGER`), multi-condition/multi-action branch preservation, approval `Approve`/`Reject` actions, and trace log inspector.

@@ -1,16 +1,23 @@
-# INNOV MAROC OS - Integrations & Native Outbox
+# INNOV MAROC OS — Integrations & Native Outbox
 
-All external providers expose explicit health state (`CONNECTED`, `CONFIGURATION_INCOMPLETE`, or `ERROR`) and never simulate successful external delivery when credentials are unset. Secrets are AES-256-GCM encrypted (`CryptoService`) and excluded from read projections.
+All external providers report live connection health (`CONNECTED`, `CONFIGURATION_INCOMPLETE`, or `ERROR`), encrypt secrets at rest with AES-256-GCM (`CryptoService`), strip sensitive fields from projections/API responses, and never fabricate external delivery success when credentials are unset.
+
+---
 
 ## 1. Native Automation & Transactional Outbox (`NATIVE_AUTOMATION`)
-- **Adapter**: `NativeAutomationAdapter` (`NATIVE_AUTOMATION`) reports native workflow and transactional outbox status in `GET /api/v1/integrations`. Legacy `N8N_AUTOMATION` adapter and `infra/n8n/` blueprints have been removed.
-- **Outbox (`outbox_events`)**: Default `destination` is `'NATIVE_AUTOMATION'`. Scheduled dispatcher (`EVERY_30_SECONDS`) recovers stale `PROCESSING` locks older than 5 minutes, claims due rows atomically, and notifies registered in-process subscribers (`LEAD_CREATED` -> `AutomationsService`).
-- **Optional Signed Outbound Webhook (`EXTERNAL_WEBHOOK`)**: When `destination = 'EXTERNAL_WEBHOOK'` and `OUTBOUND_WEBHOOK_BASE_URL` is configured, events post JSON signed with `X-Innov-Outbox-Signature` (`HMAC-SHA256`).
-- **Signed Inbound Webhook**: `POST /api/v1/integrations/webhooks/signed` validates `x-innov-signature` (`INBOUND_WEBHOOK_SECRET || WEBSITE_WEBHOOK_SECRET`), deduplicates into `integration_events`, and logs to `AuditLog`.
+- **Adapter**: `NativeAutomationAdapter` (`NATIVE_AUTOMATION`) reports native workflow & outbox metrics in `GET /api/v1/integrations`. Legacy `N8N_AUTOMATION` accounts and `infra/n8n/` blueprints are excluded/removed.
+- **Transactional Outbox (`OutboxService`)**: Default `destination = 'NATIVE_AUTOMATION'`. Scheduled dispatcher (`EVERY_30_SECONDS`) recovers stale `PROCESSING` locks >5 min, claims due rows atomically (`FOR UPDATE SKIP LOCKED`), fans out to all `17` registered `AutomationTriggerType` subscribers, or posts HMAC-signed (`X-Innov-Outbox-Signature`) webhooks to non-private/SSRF-checked external URLs.
+- **Signed Inbound Webhook**: `POST /api/v1/integrations/webhooks/signed` strictly verifies `req.rawBody` HMAC-SHA256 (`INBOUND_WEBHOOK_SECRET`), checks replay timestamp windows, deduplicates `integration_events`, and logs to `AuditLog`.
 
-## 2. Communications, Lead Capture, Email & Payments
-- **Microsoft Graph (`MICROSOFT_GRAPH`)**: HMAC-signed OAuth 2.0 URL (`GET /integrations/microsoft-graph/oauth-url`), OAuth callback code exchange (`GET /integrations/microsoft-graph/callback`), encrypted token refresh (`POST /integrations/microsoft-graph/refresh/:mailboxId` + automatic pre-expiry refresh inside `CommunicationsService`), real Graph `me/sendMail` + `inbox/messages/delta` calls when connected, and `MS_GRAPH_WEBHOOK_CLIENT_STATE` webhook validation (fail-closed in production).
-- **WhatsApp Cloud (`WHATSAPP_CLOUD`)**: Raw-body HMAC verification (`x-hub-signature-256` with `META_APP_SECRET`, fail-closed in production) and live HTTP dispatch via `https://graph.facebook.com/v21.0/{phoneNumberId}/messages` capturing returned `waMessageId` (marks `FAILED` and rejects if provider returns non-2xx).
-- **Website Forms & Facebook Lead Ads**: Deduplicated capture into CRM Leads + Lifecycle Timeline + Transactional Outbox (`LEAD_CREATED`). Website forms enforce CAPTCHA signature validation when `CAPTCHA_CHALLENGE_SECRET` is configured.
-- **SMTP Email (`EMAIL_DELIVERY`)**: Real `nodemailer` delivery for marketing campaign dispatch (`campaigns:dispatch_campaign` job handler) and approved workflow messages (`SEND_APPROVED_MESSAGE`), using per-recipient status (`SENT` / `BOUNCED`) and unsubscribe suppression enforcement.
-- **Payment Provider (`PAYMENT_PROVIDER`)**: Records pending payments verified atomically by human finance roles; never auto-marks invoices `PAID`.
+---
+
+## 2. Channel, Lead Capture, SMTP & Payment Adapters
+- **Microsoft Graph (`MICROSOFT_GRAPH`)**:
+  - OAuth URL signed with ephemeral runtime secret (`10`-minute TTL, single-use nonce replay cache, user ID binding); callback validates `/me` email consistency before persisting AES-256-GCM tokens.
+  - Webhook GET handles `validationToken` (`text/plain`, `nosniff`); POST strictly enforces `MS_GRAPH_WEBHOOK_CLIENT_STATE` (fail-closed) and triggers real `syncMailboxDelta` persistence (`EmailThread`/`EmailMessage`) via `CommunicationsService`.
+- **WhatsApp Cloud (`WHATSAPP_CLOUD`) & Meta Lead Ads (`FACEBOOK_LEAD_ADS`)**:
+  - Both `POST /integrations/webhooks/whatsapp` and `POST /integrations/webhooks/facebook-leads` enforce strict `req.rawBody` `x-hub-signature-256` (`WHATSAPP_APP_SECRET || META_APP_SECRET`) fail-closed HMAC verification.
+  - GET challenge endpoints use constant-time `timingSafeEqual` verification and explicit `text/plain` + `X-Content-Type-Options: nosniff`.
+  - WhatsApp webhooks ingest both inbound `messages` (into `CommunicationsService`) and delivery status `statuses` receipts. Live outbound dispatch targets Meta Graph `v21.0` `/messages`.
+- **Website Forms (`WEBSITE_FORMS`)**: Unifies webhook intake + transactional outbox (`eventKey: payload.submissionId`) to prevent double workflow execution and enforces signed CAPTCHA validation when configured.
+- **SMTP (`EMAIL_DELIVERY`)**: Real `nodemailer` dispatch for marketing campaigns and approved workflows (`SEND_APPROVED_MESSAGE`), HTML-escaped templates, unified `GET`/`POST` unsubscribe suppression (`SuppressionEntry` + `SuppressionRecord` + `CustomerPreference`).
