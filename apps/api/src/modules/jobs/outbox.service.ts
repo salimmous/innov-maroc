@@ -5,15 +5,62 @@ import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { CryptoService } from '../../common/crypto/crypto.service';
 
+export type OutboxSubscriber = (event: {
+  id: string;
+  aggregateType: string;
+  aggregateId: string;
+  eventType: string;
+  idempotencyKey: string;
+  destination: string;
+  payload: Record<string, unknown>;
+}) => Promise<void>;
+
 @Injectable()
 export class OutboxService {
   private readonly logger = new Logger(OutboxService.name);
+  private readonly subscribers = new Map<string, OutboxSubscriber[]>();
 
   constructor(
     private readonly prisma: PrismaService,
     private readonly config: ConfigService,
     private readonly crypto: CryptoService,
   ) {}
+
+  registerSubscriber(eventType: string, handler: OutboxSubscriber): void {
+    const existing = this.subscribers.get(eventType) || [];
+    existing.push(handler);
+    this.subscribers.set(eventType, existing);
+  }
+
+  private async dispatchNativeInProcess(ev: {
+    id: string;
+    aggregateType: string;
+    aggregateId: string;
+    eventType: string;
+    idempotencyKey: string;
+    destination: string;
+    payloadJson: unknown;
+  }) {
+    const handlers = [
+      ...(this.subscribers.get(ev.eventType) || []),
+      ...(this.subscribers.get('*') || []),
+    ];
+    const payload =
+      ev.payloadJson && typeof ev.payloadJson === 'object' && !Array.isArray(ev.payloadJson)
+        ? (ev.payloadJson as Record<string, unknown>)
+        : {};
+    for (const handler of handlers) {
+      await handler({
+        id: ev.id,
+        aggregateType: ev.aggregateType,
+        aggregateId: ev.aggregateId,
+        eventType: ev.eventType,
+        idempotencyKey: ev.idempotencyKey,
+        destination: ev.destination,
+        payload,
+      });
+    }
+  }
 
   /**
    * Atomically enqueue an outbox event inside the caller's Prisma transaction
@@ -45,7 +92,7 @@ export class OutboxService {
         aggregateId: opts.aggregateId,
         eventType: opts.eventType,
         idempotencyKey: opts.idempotencyKey,
-        destination: opts.destination || 'N8N_AUTOMATION',
+        destination: opts.destination || 'NATIVE_AUTOMATION',
         payloadJson: opts.payload as any,
         status: 'PENDING',
         maxRetries: opts.maxRetries ?? 5,
@@ -56,14 +103,29 @@ export class OutboxService {
 
   @Cron(CronExpression.EVERY_30_SECONDS)
   async scheduledDispatch() {
-    const baseUrl = this.config.get<string>('N8N_WEBHOOK_BASE_URL')?.trim();
-    if (!baseUrl) return;
     await this.dispatchPending(20);
   }
 
   async dispatchPending(limit = 20) {
-    const baseUrl = this.config.get<string>('N8N_WEBHOOK_BASE_URL')?.trim();
-    const secret = this.config.get<string>('N8N_WEBHOOK_SECRET')?.trim() || '';
+    const baseUrl = this.config.get<string>('OUTBOUND_WEBHOOK_BASE_URL')?.trim();
+    const secret =
+      this.config.get<string>('OUTBOUND_WEBHOOK_SECRET')?.trim() ||
+      this.config.get<string>('INBOUND_WEBHOOK_SECRET')?.trim() ||
+      '';
+
+    // Recover events orphaned in PROCESSING if a worker process crashed >5 minutes ago
+    const staleCutoff = new Date(Date.now() - 5 * 60 * 1000);
+    await this.prisma.outboxEvent.updateMany({
+      where: {
+        status: 'PROCESSING',
+        updatedAt: { lt: staleCutoff },
+      },
+      data: {
+        status: 'FAILED',
+        nextAttemptAt: new Date(),
+        lastError: 'Recovered stale PROCESSING lock after worker interruption',
+      },
+    });
 
     const due = await this.prisma.outboxEvent.findMany({
       where: {
@@ -83,12 +145,13 @@ export class OutboxService {
     };
 
     for (const ev of due) {
-      if (!baseUrl) {
+      const isExternalWebhook = ev.destination === 'EXTERNAL_WEBHOOK';
+      if (isExternalWebhook && !baseUrl) {
         await this.prisma.outboxEvent.update({
           where: { id: ev.id },
           data: {
             lastError:
-              'N8N_WEBHOOK_BASE_URL is not configured; event retained durably in PENDING outbox',
+              'OUTBOUND_WEBHOOK_BASE_URL is not configured; external event retained durably in PENDING outbox',
           },
         });
         summary.deferredUnconfigured += 1;
@@ -96,46 +159,52 @@ export class OutboxService {
       }
 
       const attempt = ev.retryCount + 1;
-      await this.prisma.outboxEvent.update({
-        where: { id: ev.id },
+      const claimed = await this.prisma.outboxEvent.updateMany({
+        where: { id: ev.id, status: { in: ['PENDING', 'FAILED'] } },
         data: { status: 'PROCESSING', retryCount: attempt },
       });
-
-      const targetUrl = `${baseUrl.replace(/\/$/, '')}/${encodeURIComponent(
-        ev.eventType.toLowerCase(),
-      )}`;
-      const bodyStr = JSON.stringify({
-        id: ev.id,
-        idempotencyKey: ev.idempotencyKey,
-        aggregateType: ev.aggregateType,
-        aggregateId: ev.aggregateId,
-        eventType: ev.eventType,
-        occurredAt: ev.createdAt,
-        payload: ev.payloadJson,
-      });
-
-      const signature = secret ? this.crypto.hmacSha256Hex(secret, bodyStr) : '';
+      if (claimed.count === 0) {
+        continue;
+      }
 
       try {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 10000);
-        try {
-          const resp = await fetch(targetUrl, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'X-Innov-Outbox-Id': ev.id,
-              'X-Innov-Idempotency-Key': ev.idempotencyKey,
-              ...(signature ? { 'X-Innov-Outbox-Signature': signature } : {}),
-            },
-            body: bodyStr,
-            signal: controller.signal,
+        if (!isExternalWebhook) {
+          await this.dispatchNativeInProcess(ev);
+        } else {
+          const targetUrl = `${baseUrl!.replace(/\/$/, '')}/${encodeURIComponent(
+            ev.eventType.toLowerCase(),
+          )}`;
+          const bodyStr = JSON.stringify({
+            id: ev.id,
+            idempotencyKey: ev.idempotencyKey,
+            aggregateType: ev.aggregateType,
+            aggregateId: ev.aggregateId,
+            eventType: ev.eventType,
+            occurredAt: ev.createdAt,
+            payload: ev.payloadJson,
           });
-          if (!resp.ok) {
-            throw new Error(`Outbox destination returned HTTP ${resp.status}`);
+
+          const signature = secret ? this.crypto.hmacSha256Hex(secret, bodyStr) : '';
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 10000);
+          try {
+            const resp = await fetch(targetUrl, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'X-Innov-Outbox-Id': ev.id,
+                'X-Innov-Idempotency-Key': ev.idempotencyKey,
+                ...(signature ? { 'X-Innov-Outbox-Signature': signature } : {}),
+              },
+              body: bodyStr,
+              signal: controller.signal,
+            });
+            if (!resp.ok) {
+              throw new Error(`Outbox destination returned HTTP ${resp.status}`);
+            }
+          } finally {
+            clearTimeout(timer);
           }
-        } finally {
-          clearTimeout(timer);
         }
 
         await this.prisma.outboxEvent.update({
@@ -211,8 +280,9 @@ export class OutboxService {
     ]);
 
     return {
-      configuredDestination: Boolean(
-        this.config.get<string>('N8N_WEBHOOK_BASE_URL')?.trim(),
+      configuredDestination: true,
+      externalWebhookConfigured: Boolean(
+        this.config.get<string>('OUTBOUND_WEBHOOK_BASE_URL')?.trim(),
       ),
       counts: counts.reduce(
         (acc, row) => ({ ...acc, [row.status]: row._count._all }),

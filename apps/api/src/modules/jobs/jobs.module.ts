@@ -23,13 +23,14 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
   private readonly handlers = new Map<string, JobHandler>();
   private readonly bullQueues = new Map<string, Queue>();
   private readonly bullWorkers = new Map<string, Worker>();
+  private readonly workerConnections: IORedis[] = [];
   private redisConnection: IORedis | null = null;
   private bullActive = false;
 
   constructor(
     private readonly config: ConfigService,
     private readonly prisma: PrismaService,
-  ) { }
+  ) {}
 
   async onModuleInit(): Promise<void> {
     const redisEnabled = this.config.get<string>('REDIS_ENABLED') === 'true';
@@ -45,6 +46,13 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
         await conn.ping();
         this.redisConnection = conn;
         this.bullActive = true;
+        // Bind workers for handlers registered before Redis initialization finished
+        for (const key of this.handlers.keys()) {
+          const [queueName] = key.split(':');
+          if (queueName) {
+            this.ensureBullQueueAndWorker(queueName);
+          }
+        }
         this.logger.log('Connected to Redis for BullMQ background processing');
       } catch (err) {
         this.logger.warn(
@@ -62,29 +70,76 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     for (const queue of this.bullQueues.values()) {
       await queue.close();
     }
-    if (this.redisConnection) {
-      await this.redisConnection.quit();
+    for (const wConn of this.workerConnections) {
+      await wConn.quit().catch(() => undefined);
     }
+    if (this.redisConnection) {
+      await this.redisConnection.quit().catch(() => undefined);
+    }
+  }
+
+  private ensureBullQueueAndWorker(queueName: string): Queue | null {
+    if (!this.bullActive || !this.redisConnection) {
+      return null;
+    }
+
+    let queue = this.bullQueues.get(queueName);
+    if (!queue) {
+      queue = new Queue(queueName, { connection: this.redisConnection as any });
+      this.bullQueues.set(queueName, queue);
+    }
+
+    if (!this.bullWorkers.has(queueName)) {
+      // BullMQ Workers issue blocking commands and require their own dedicated IORedis connection
+      const workerConn = this.redisConnection.duplicate({ maxRetriesPerRequest: null });
+      this.workerConnections.push(workerConn);
+
+      const worker = new Worker(
+        queueName,
+        async (job) => {
+          const jobRef = String(job.id || '');
+          const attempt = (job.attemptsMade || 0) + 1;
+          const maxAttempts = job.opts?.attempts ?? 3;
+          const fn = this.handlers.get(`${queueName}:${job.name}`);
+
+          await this.prisma.backgroundJob.updateMany({
+            where: { OR: [{ id: jobRef }, { idempotencyKey: jobRef }] },
+            data: { status: 'ACTIVE', attemptsMade: attempt },
+          });
+
+          try {
+            if (!fn) {
+              throw new Error(`No job handler registered for ${queueName}:${job.name}`);
+            }
+            await fn((job.data as Record<string, unknown>) || {});
+            await this.prisma.backgroundJob.updateMany({
+              where: { OR: [{ id: jobRef }, { idempotencyKey: jobRef }] },
+              data: { status: 'COMPLETED', completedAt: new Date(), lastError: null },
+            });
+          } catch (err) {
+            const errorMsg = (err as Error).message || 'BullMQ job execution error';
+            const isDeadLetter = attempt >= maxAttempts;
+            await this.prisma.backgroundJob.updateMany({
+              where: { OR: [{ id: jobRef }, { idempotencyKey: jobRef }] },
+              data: {
+                status: isDeadLetter ? 'DEAD_LETTER' : 'RETRY_SCHEDULED',
+                lastError: errorMsg,
+              },
+            });
+            throw err;
+          }
+        },
+        { connection: workerConn as any },
+      );
+      this.bullWorkers.set(queueName, worker);
+    }
+
+    return queue;
   }
 
   registerHandler(queueName: string, jobName: string, handler: JobHandler): void {
     this.handlers.set(`${queueName}:${jobName}`, handler);
-
-    if (this.bullActive && this.redisConnection && !this.bullWorkers.has(queueName)) {
-      const queue = new Queue(queueName, { connection: this.redisConnection as any });
-      this.bullQueues.set(queueName, queue);
-      const worker = new Worker(
-        queueName,
-        async (job) => {
-          const fn = this.handlers.get(`${queueName}:${job.name}`);
-          if (fn) {
-            await fn(job.data as Record<string, unknown>);
-          }
-        },
-        { connection: this.redisConnection as any },
-      );
-      this.bullWorkers.set(queueName, worker);
-    }
+    this.ensureBullQueueAndWorker(queueName);
   }
 
   async enqueue(opts: {
@@ -120,11 +175,10 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     });
 
     if (this.bullActive && this.redisConnection) {
-      let queue = this.bullQueues.get(opts.queueName);
-      if (!queue) {
-        queue = new Queue(opts.queueName, { connection: this.redisConnection as any });
-        this.bullQueues.set(opts.queueName, queue);
-      }
+      const queue =
+        this.ensureBullQueueAndWorker(opts.queueName) ||
+        new Queue(opts.queueName, { connection: this.redisConnection as any });
+      this.bullQueues.set(opts.queueName, queue);
       await queue.add(opts.jobName, opts.payload, {
         jobId: opts.idempotencyKey || record.id,
         attempts: maxAttempts,
@@ -141,6 +195,21 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
   @Cron(CronExpression.EVERY_30_SECONDS)
   async pollDueDatabaseJobs(): Promise<void> {
     if (this.bullActive) return;
+
+    // Recover jobs stranded in ACTIVE after a worker crash >5 minutes ago
+    const staleCutoff = new Date(Date.now() - 5 * 60 * 1000);
+    await this.prisma.backgroundJob.updateMany({
+      where: {
+        status: 'ACTIVE',
+        updatedAt: { lt: staleCutoff },
+      },
+      data: {
+        status: 'RETRY_SCHEDULED',
+        nextRunAt: new Date(),
+        lastError: 'Recovered stale ACTIVE lock after worker interruption',
+      },
+    });
+
     const dueJobs = await this.prisma.backgroundJob.findMany({
       where: {
         status: { in: ['QUEUED', 'RETRY_SCHEDULED'] },
@@ -157,20 +226,23 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
 
   async processSingleDbJob(jobId: string): Promise<void> {
     const job = await this.prisma.backgroundJob.findUnique({ where: { id: jobId } });
-    if (!job || job.status === 'COMPLETED' || job.status === 'DEAD_LETTER') return;
+    if (!job || !['QUEUED', 'RETRY_SCHEDULED'].includes(job.status)) return;
 
     const handler = this.handlers.get(`${job.queueName}:${job.jobName}`);
     const attempt = job.attemptsMade + 1;
 
-    try {
-      await this.prisma.backgroundJob.update({
-        where: { id: job.id },
-        data: { status: 'ACTIVE', attemptsMade: attempt },
-      });
+    // Atomic conditional claim prevents double-execution across workers/cron ticks
+    const claimed = await this.prisma.backgroundJob.updateMany({
+      where: { id: job.id, status: { in: ['QUEUED', 'RETRY_SCHEDULED'] } },
+      data: { status: 'ACTIVE', attemptsMade: attempt },
+    });
+    if (claimed.count === 0) return;
 
-      if (handler) {
-        await handler((job.payloadJson as Record<string, unknown>) || {});
+    try {
+      if (!handler) {
+        throw new Error(`No job handler registered for ${job.queueName}:${job.jobName}`);
       }
+      await handler((job.payloadJson as Record<string, unknown>) || {});
 
       await this.prisma.backgroundJob.update({
         where: { id: job.id },

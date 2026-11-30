@@ -7,13 +7,16 @@ import {
   Patch,
   Post,
   Query,
+  Res,
   UseGuards,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
+import { Response } from 'express';
 import { TrainingService } from './training.service';
 import {
   AuthenticatedUser,
   CurrentUser,
+  Public,
   RequirePermissions,
 } from '../../common/decorators/auth.decorators';
 import { JwtAuthGuard, PermissionsGuard } from '../../common/guards/rbac.guards';
@@ -125,6 +128,23 @@ export class TrainingController {
   @RequirePermissions('training:read')
   listCertificates() {
     return this.trainingService.listCertificates();
+  }
+
+  @Get('certificates/:id/pdf')
+  @RequirePermissions('training:read')
+  @ApiOperation({ summary: 'Download official training certificate PDF' })
+  async downloadCertificatePdf(@Param('id') id: string, @Res() res: Response) {
+    const { certificateNumber, pdfBuffer } = await this.trainingService.renderCertificatePdf(id);
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="${certificateNumber}.pdf"`);
+    res.send(pdfBuffer);
+  }
+
+  @Public()
+  @Get('certificates/verify/:code')
+  @ApiOperation({ summary: 'Public verification endpoint for INNOV MAROC training certificates' })
+  verifyCertificate(@Param('code') code: string) {
+    return this.trainingService.verifyCertificateByCode(code);
   }
 
   @Post('registrations/:id/certificate')

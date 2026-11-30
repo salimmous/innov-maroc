@@ -80,10 +80,21 @@ export class LifecycleController {
   @HttpCode(200)
   @ApiOperation({
     summary:
-      'Record marketing or commercial opt-out suppression while keeping transactional communications governed separately',
+      'Record marketing opt-out suppression while keeping transactional communications governed separately',
   })
-  publicOptOut(@Body() body: Record<string, any>) {
-    return this.identityService.recordSuppression(body as any);
+  async publicOptOut(@Body() body: Record<string, any>) {
+    // Public unauthenticated endpoint is restricted to MARKETING_ONLY via email/phone to prevent DNC sabotage & PII disclosure
+    const result = await this.identityService.recordSuppression({
+      email: body?.email,
+      phone: body?.phone,
+      scope: 'MARKETING_ONLY',
+      reason: body?.reason,
+    });
+    return {
+      marketingStopped: result.marketingStopped,
+      transactionalCommunicationsAllowed: result.transactionalCommunicationsAllowed,
+      scope: 'MARKETING_ONLY',
+    };
   }
 
   // --- Authenticated Identity & Duplicate Resolution ---

@@ -1,6 +1,8 @@
 import {
+  BadRequestException,
   Body,
   Controller,
+  ForbiddenException,
   Get,
   Injectable,
   Module,
@@ -79,7 +81,7 @@ export class ReportsService {
     }
     if (user.roles.includes('FINANCE')) return 'FINANCE';
     if (user.roles.includes('TRAINING_MANAGER')) return 'TRAINING_MANAGER';
-    if (user.roles.includes('SALES_MANAGER') || user.roles.includes('MARKETING')) {
+    if (user.roles.includes('MANAGER') || user.roles.includes('SALES_MANAGER') || user.roles.includes('MARKETING')) {
       return 'MANAGER';
     }
     if (user.roles.includes('COMMERCIAL')) return 'COMMERCIAL';
@@ -1109,15 +1111,33 @@ export class ReportsService {
     return Buffer.from(pdf, 'utf8');
   }
 
-  async exportReport(domain: string, format: 'csv' | 'xlsx' | 'pdf') {
+  async exportReport(
+    domain: string,
+    format: 'csv' | 'xlsx' | 'pdf',
+    from?: string,
+    to?: string,
+  ) {
     const rows: string[][] = [];
     let title = 'Rapport INNOV MAROC Business OS';
+    const parsedFrom = from ? new Date(from) : undefined;
+    const parsedTo = to ? new Date(`${to}T23:59:59.999Z`) : undefined;
+    const dateFilter =
+      (parsedFrom && !Number.isNaN(parsedFrom.getTime())) ||
+      (parsedTo && !Number.isNaN(parsedTo.getTime()))
+        ? {
+            ...(parsedFrom && !Number.isNaN(parsedFrom.getTime()) ? { gte: parsedFrom } : {}),
+            ...(parsedTo && !Number.isNaN(parsedTo.getTime()) ? { lte: parsedTo } : {}),
+          }
+        : undefined;
 
     if (domain === 'finance') {
       title = 'Rapport Financier Factures - INNOV MAROC';
       rows.push(['Reference', 'Client', 'Total TTC (MAD)', 'Paye Verifie (MAD)', 'Reste (MAD)', 'Statut']);
       const invoices = await this.prisma.invoice.findMany({
-        where: { deletedAt: null },
+        where: {
+          deletedAt: null,
+          ...(dateFilter ? { issueDate: dateFilter } : {}),
+        },
         include: { customer: true },
         orderBy: { issueDate: 'desc' },
         take: 500,
@@ -1136,7 +1156,10 @@ export class ReportsService {
       title = 'Rapport Sessions Formation - INNOV MAROC';
       rows.push(['Reference', 'Programme', 'Debut', 'Fin', 'Capacite', 'Inscrits', 'Statut']);
       const sessions = await this.prisma.trainingSession.findMany({
-        where: { deletedAt: null },
+        where: {
+          deletedAt: null,
+          ...(dateFilter ? { startDate: dateFilter } : {}),
+        },
         include: { programme: true, _count: { select: { registrations: true } } },
         orderBy: { startDate: 'desc' },
         take: 500,
@@ -1156,7 +1179,11 @@ export class ReportsService {
       title = 'Rapport Commercial Leads - INNOV MAROC';
       rows.push(['Reference', 'Nom', 'Societe', 'Email', 'Telephone', 'Priorite', 'Statut', 'Score']);
       const leads = await this.prisma.lead.findMany({
-        where: { deletedAt: null, status: { not: LeadStatus.MERGED } },
+        where: {
+          deletedAt: null,
+          status: { not: LeadStatus.MERGED },
+          ...(dateFilter ? { createdAt: dateFilter } : {}),
+        },
         orderBy: { createdAt: 'desc' },
         take: 500,
       });
@@ -1174,10 +1201,17 @@ export class ReportsService {
       }
     }
 
+    const safeDomain =
+      domain === 'finance' || domain === 'training' ? domain : 'commercial';
+    const safeCell = (val: unknown) => {
+      const str = String(val ?? '');
+      return /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+    };
+
     if (format === 'pdf') {
       const lines = rows.map((r) => r.join(' | '));
       return {
-        filename: `innov-maroc-${domain}.pdf`,
+        filename: `innov-maroc-${safeDomain}.pdf`,
         mimeType: 'application/pdf',
         buffer: this.buildMinimalPdf(title, lines),
       };
@@ -1190,7 +1224,7 @@ export class ReportsService {
             `<Row>${r
               .map(
                 (cell) =>
-                  `<Cell><Data ss:Type="String">${String(cell)
+                  `<Cell><Data ss:Type="String">${safeCell(cell)
                     .replace(/&/g, '&amp;')
                     .replace(/</g, '&lt;')
                     .replace(/>/g, '&gt;')}</Data></Cell>`,
@@ -1202,20 +1236,20 @@ export class ReportsService {
 <?mso-application progid="Excel.Sheet"?>
 <Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet"
  xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
- <Worksheet ss:Name="${domain}"><Table>${xmlRows}</Table></Worksheet>
+ <Worksheet ss:Name="${safeDomain}"><Table>${xmlRows}</Table></Worksheet>
 </Workbook>`;
       return {
-        filename: `innov-maroc-${domain}.xls`,
+        filename: `innov-maroc-${safeDomain}.xls`,
         mimeType: 'application/vnd.ms-excel',
         buffer: Buffer.from(workbook, 'utf8'),
       };
     }
 
     const csv = rows
-      .map((r) => r.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(','))
+      .map((r) => r.map((c) => `"${safeCell(c).replace(/"/g, '""')}"`).join(','))
       .join('\n');
     return {
-      filename: `innov-maroc-${domain}.csv`,
+      filename: `innov-maroc-${safeDomain}.csv`,
       mimeType: 'text/csv; charset=utf-8',
       buffer: Buffer.from(csv, 'utf8'),
     };
@@ -1710,7 +1744,7 @@ export class ReportsController {
   }
 
   @Post('alerts/:alertKey/resolve')
-  @RequirePermissions('dashboard:read')
+  @RequirePermissions('tasks:write')
   resolveAlert(
     @Param('alertKey') alertKey: string,
     @Body() body: { status: 'OPEN' | 'ACKNOWLEDGED' | 'RESOLVED'; bucket?: string; severity?: string; notes?: string },
@@ -1743,9 +1777,21 @@ export class ReportsController {
   async exportFile(
     @Query('domain') domain = 'commercial',
     @Query('format') format: 'csv' | 'xlsx' | 'pdf' = 'csv',
+    @Query('from') from: string | undefined,
+    @Query('to') to: string | undefined,
+    @CurrentUser() user: AuthenticatedUser,
     @Res() res: Response,
   ) {
-    const out = await this.reportsService.exportReport(domain, format);
+    const allowedDomains = new Set(['commercial', 'training', 'finance']);
+    if (!allowedDomains.has(domain)) {
+      throw new BadRequestException('Invalid export domain (allowed: commercial, training, finance)');
+    }
+    const isDirector =
+      user.roles.includes('SUPER_ADMIN') || user.roles.includes('COMPANY_OWNER');
+    if (domain === 'finance' && !isDirector && !user.permissions.includes('finance:read')) {
+      throw new ForbiddenException('Exporting finance reports requires finance:read permission');
+    }
+    const out = await this.reportsService.exportReport(domain, format, from, to);
     res.setHeader('Content-Type', out.mimeType);
     res.setHeader('Content-Disposition', `attachment; filename="${out.filename}"`);
     res.send(out.buffer);

@@ -5,14 +5,18 @@ import {
   ForbiddenException,
   Get,
   Injectable,
+  Logger,
   Module,
   NotFoundException,
+  Optional,
   Param,
   Patch,
   Post,
   Query,
+  UnauthorizedException,
   UseGuards,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import {
   ActivityType,
@@ -28,6 +32,7 @@ import {
   WhatsappDeliveryStatus,
 } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
+import { CryptoService } from '../../common/crypto/crypto.service';
 import {
   AuthenticatedUser,
   CurrentUser,
@@ -46,6 +51,8 @@ import { RealtimeGateway } from '../realtime/realtime.module';
 
 @Injectable()
 export class CommunicationsService {
+  private readonly logger = new Logger(CommunicationsService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly crm: CrmService,
@@ -54,7 +61,118 @@ export class CommunicationsService {
     private readonly identityService: IdentityService,
     private readonly followUpService: FollowUpService,
     private readonly realtime: RealtimeGateway,
+    @Optional() private readonly crypto?: CryptoService,
+    @Optional() private readonly config?: ConfigService,
   ) {}
+
+  private async getValidGraphToken(mailbox: {
+    id: string;
+    tenantId: string | null;
+    encryptedAccessToken: string | null;
+    encryptedRefreshToken: string | null;
+    tokenExpiresAt: Date | null;
+  }): Promise<string> {
+    if (!this.crypto || !mailbox.encryptedAccessToken) {
+      throw new UnauthorizedException('Microsoft Graph access token unavailable');
+    }
+
+    const needsRefresh =
+      mailbox.tokenExpiresAt &&
+      mailbox.tokenExpiresAt.getTime() < Date.now() + 60_000 &&
+      Boolean(mailbox.encryptedRefreshToken);
+
+    if (!needsRefresh) {
+      return this.crypto.decrypt(mailbox.encryptedAccessToken);
+    }
+
+    const clientId = this.config?.get<string>('MS_GRAPH_CLIENT_ID');
+    const clientSecret = this.config?.get<string>('MS_GRAPH_CLIENT_SECRET');
+    const tenant = mailbox.tenantId || this.config?.get<string>('MS_GRAPH_TENANT_ID') || 'common';
+    if (!clientId || !clientSecret || !mailbox.encryptedRefreshToken) {
+      throw new UnauthorizedException('Microsoft Graph token expired and cannot be refreshed');
+    }
+
+    const refreshToken = this.crypto.decrypt(mailbox.encryptedRefreshToken);
+    const params = new URLSearchParams({
+      client_id: clientId,
+      client_secret: clientSecret,
+      refresh_token: refreshToken,
+      grant_type: 'refresh_token',
+      scope: 'offline_access User.Read Mail.ReadWrite Mail.Send',
+    });
+
+    const resp = await fetch(`https://login.microsoftonline.com/${tenant}/oauth2/v2.0/token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: params.toString(),
+    });
+    const data: any = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data?.access_token) {
+      await this.prisma.emailAccount.update({
+        where: { id: mailbox.id },
+        data: {
+          connectionState: IntegrationConnectionState.AUTHENTICATION_REQUIRED,
+          lastError: `Token refresh failed (${resp.status})`,
+        },
+      });
+      throw new UnauthorizedException('Microsoft Graph token refresh failed; re-authorize OAuth');
+    }
+
+    const newAccess = String(data.access_token);
+    await this.prisma.emailAccount.update({
+      where: { id: mailbox.id },
+      data: {
+        encryptedAccessToken: this.crypto.encrypt(newAccess),
+        ...(data.refresh_token
+          ? { encryptedRefreshToken: this.crypto.encrypt(String(data.refresh_token)) }
+          : {}),
+        tokenExpiresAt: new Date(Date.now() + Number(data.expires_in || 3600) * 1000),
+        connectionState: IntegrationConnectionState.CONNECTED,
+        lastError: null,
+      },
+    });
+    return newAccess;
+  }
+
+  private async dispatchGraphMail(opts: {
+    mailbox: {
+      id: string;
+      tenantId: string | null;
+      encryptedAccessToken: string | null;
+      encryptedRefreshToken: string | null;
+      tokenExpiresAt: Date | null;
+    };
+    toRecipients: string[];
+    ccRecipients?: string[];
+    subject: string;
+    bodyText: string;
+  }): Promise<void> {
+    const token = await this.getValidGraphToken(opts.mailbox);
+    const resp = await fetch('https://graph.microsoft.com/v1.0/me/sendMail', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        message: {
+          subject: opts.subject,
+          body: { contentType: 'Text', content: opts.bodyText },
+          toRecipients: opts.toRecipients.map((address) => ({ emailAddress: { address } })),
+          ...(opts.ccRecipients?.length
+            ? { ccRecipients: opts.ccRecipients.map((address) => ({ emailAddress: { address } })) }
+            : {}),
+        },
+        saveToSentItems: true,
+      }),
+    });
+    if (!resp.ok) {
+      const errBody = await resp.text().catch(() => '');
+      throw new BadRequestException(
+        `Microsoft Graph sendMail failed (${resp.status}): ${errBody.slice(0, 180)}`,
+      );
+    }
+  }
 
   private sanitizeHtml(raw: string): string {
     return raw
@@ -94,9 +212,35 @@ export class CommunicationsService {
   }) {
     const [emailAccounts, whatsappAccounts, outlookThreads, waConversations, unifiedThreads] =
       await Promise.all([
-        this.prisma.emailAccount.findMany({ orderBy: { emailAddress: 'asc' } }),
+        this.prisma.emailAccount.findMany({
+          select: {
+            id: true,
+            emailAddress: true,
+            displayName: true,
+            mailboxType: true,
+            provider: true,
+            tenantId: true,
+            userId: true,
+            departmentId: true,
+            connectionState: true,
+            lastSyncedAt: true,
+            createdAt: true,
+            updatedAt: true,
+          },
+          orderBy: { emailAddress: 'asc' },
+        }),
         this.prisma.whatsappAccount.findMany({
-          include: { templates: true },
+          select: {
+            id: true,
+            phoneNumberId: true,
+            displayPhoneNumber: true,
+            businessName: true,
+            wabaId: true,
+            connectionState: true,
+            createdAt: true,
+            updatedAt: true,
+            templates: true,
+          },
           orderBy: { displayPhoneNumber: 'asc' },
         }),
         this.prisma.emailThread.findMany({
@@ -159,7 +303,19 @@ export class CommunicationsService {
 
   async listOutlookMailboxes() {
     return this.prisma.emailAccount.findMany({
-      include: {
+      select: {
+        id: true,
+        emailAddress: true,
+        displayName: true,
+        mailboxType: true,
+        provider: true,
+        tenantId: true,
+        userId: true,
+        departmentId: true,
+        connectionState: true,
+        lastSyncedAt: true,
+        createdAt: true,
+        updatedAt: true,
         user: { select: { id: true, firstName: true, lastName: true, email: true } },
         _count: { select: { threads: true } },
       },
@@ -296,6 +452,16 @@ export class CommunicationsService {
       mailbox.connectionState === IntegrationConnectionState.CONNECTED &&
       Boolean(mailbox.encryptedAccessToken);
 
+    if (graphConnected) {
+      await this.dispatchGraphMail({
+        mailbox,
+        toRecipients: [toEmail],
+        ccRecipients: input.ccEmails || [],
+        subject: input.subject.trim(),
+        bodyText: bodyFinal,
+      });
+    }
+
     if (!thread) {
       thread = await this.prisma.emailThread.create({
         data: {
@@ -377,14 +543,41 @@ export class CommunicationsService {
       };
     }
 
+    const token = await this.getValidGraphToken(mailbox);
+    const deltaUrl =
+      mailbox.deltaLink ||
+      'https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$top=20';
+
+    const resp = await fetch(deltaUrl, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const deltaJson: any = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      await this.prisma.emailAccount.update({
+        where: { id: mailbox.id },
+        data: {
+          connectionState: IntegrationConnectionState.SYNCHRONIZATION_ERROR,
+          lastError: `Delta sync HTTP ${resp.status}`,
+        },
+      });
+      throw new BadRequestException(`Microsoft Graph delta sync failed (${resp.status})`);
+    }
+
+    const newDeltaLink = deltaJson?.['@odata.deltaLink'] || deltaJson?.['@odata.nextLink'] || mailbox.deltaLink;
     const updated = await this.prisma.emailAccount.update({
       where: { id: mailbox.id },
-      data: { lastSyncedAt: new Date() },
+      data: {
+        lastSyncedAt: new Date(),
+        deltaLink: newDeltaLink ? String(newDeltaLink) : null,
+        connectionState: IntegrationConnectionState.CONNECTED,
+        lastError: null,
+      },
     });
     return {
       mailboxId: updated.id,
       emailAddress: updated.emailAddress,
       synced: true,
+      fetchedCount: Array.isArray(deltaJson?.value) ? deltaJson.value.length : 0,
       connectionState: updated.connectionState,
       lastSyncedAt: updated.lastSyncedAt,
     };
@@ -834,6 +1027,23 @@ export class CommunicationsService {
       draft.thread.emailAccount.connectionState === IntegrationConnectionState.CONNECTED &&
       Boolean(draft.thread.emailAccount.encryptedAccessToken);
 
+    if (graphConnected) {
+      const toRecipients = Array.isArray(draft.toRecipientsJson)
+        ? draft.toRecipientsJson.map(String).filter(Boolean)
+        : [];
+      if (toRecipients.length > 0) {
+        await this.dispatchGraphMail({
+          mailbox: draft.thread.emailAccount,
+          toRecipients,
+          ccRecipients: Array.isArray(draft.ccRecipientsJson)
+            ? draft.ccRecipientsJson.map(String).filter(Boolean)
+            : [],
+          subject: draft.subject,
+          bodyText: finalBody,
+        });
+      }
+    }
+
     const updated = await this.prisma.emailMessage.update({
       where: { id: draft.id },
       data: {
@@ -1227,19 +1437,71 @@ export class CommunicationsService {
       }
     }
 
+    const waToken = process.env.WHATSAPP_ACCESS_TOKEN?.trim();
+    const phoneNumberId = convo.whatsappAccount.phoneNumberId;
     const cloudConnected =
       convo.whatsappAccount.connectionState === IntegrationConnectionState.CONNECTED &&
-      Boolean(process.env.WHATSAPP_ACCESS_TOKEN);
+      Boolean(waToken) &&
+      Boolean(phoneNumberId) &&
+      !phoneNumberId.startsWith('pending-');
 
-    if (!cloudConnected) {
+    if (!cloudConnected || !waToken) {
       throw new BadRequestException(
         'WhatsApp Cloud API credentials are not connected (CONFIGURATION_INCOMPLETE). Configure WHATSAPP_ACCESS_TOKEN and WHATSAPP_PHONE_NUMBER_ID before live dispatch.',
+      );
+    }
+
+    const toPhone = convo.waPhone.replace(/[^\d+]/g, '').replace(/^\+/, '');
+    const waPayload = body.templateName
+      ? {
+          messaging_product: 'whatsapp',
+          to: toPhone,
+          type: 'template',
+          template: {
+            name: body.templateName,
+            language: { code: 'fr' },
+          },
+        }
+      : {
+          messaging_product: 'whatsapp',
+          to: toPhone,
+          type: 'text',
+          text: { body: body.content },
+        };
+
+    const waResp = await fetch(
+      `https://graph.facebook.com/v21.0/${encodeURIComponent(phoneNumberId)}/messages`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${waToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(waPayload),
+      },
+    );
+    const waJson: any = await waResp.json().catch(() => ({}));
+    if (!waResp.ok) {
+      await this.prisma.whatsappMessage.create({
+        data: {
+          conversationId: convo.id,
+          direction: MessageDirection.OUTBOUND,
+          messageType: body.templateName ? 'TEMPLATE' : 'TEXT',
+          templateName: body.templateName || null,
+          content: body.content,
+          deliveryStatus: WhatsappDeliveryStatus.FAILED,
+          approvalStatus: ApprovalStatus.APPROVED,
+        },
+      });
+      throw new BadRequestException(
+        `WhatsApp Cloud API delivery failed (${waResp.status}): ${waJson?.error?.message || 'provider error'}`,
       );
     }
 
     const msg = await this.prisma.whatsappMessage.create({
       data: {
         conversationId: convo.id,
+        waMessageId: waJson?.messages?.[0]?.id ? String(waJson.messages[0].id) : null,
         direction: MessageDirection.OUTBOUND,
         messageType: body.templateName ? 'TEMPLATE' : 'TEXT',
         templateName: body.templateName || null,
@@ -1277,7 +1539,18 @@ export class CommunicationsService {
 
   async listWhatsAppAccounts() {
     return this.prisma.whatsappAccount.findMany({
-      include: { templates: true, _count: { select: { conversations: true } } },
+      select: {
+        id: true,
+        phoneNumberId: true,
+        displayPhoneNumber: true,
+        businessName: true,
+        wabaId: true,
+        connectionState: true,
+        createdAt: true,
+        updatedAt: true,
+        templates: true,
+        _count: { select: { conversations: true } },
+      },
       orderBy: { displayPhoneNumber: 'asc' },
     });
   }

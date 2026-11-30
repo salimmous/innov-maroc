@@ -734,29 +734,68 @@ export class CrmService {
 
     let registration = null;
     if (opts.sessionId) {
-      const parts = lead.fullName.trim().split(/\s+/);
-      const participant = await this.prisma.participant.create({
-        data: {
-          contactId: lead.contactId,
-          companyId: lead.companyId,
-          firstName: parts[0] || lead.fullName,
-          lastName: parts.slice(1).join(' ') || '-',
-          email: lead.email || 'non-renseigne@innov-maroc.local',
-          phone: lead.phone,
-          jobTitle: lead.position,
-        },
-      });
-      const regRef = await this.nextCode('REG', () => this.prisma.registration.count());
-      registration = await this.prisma.registration.create({
-        data: {
-          reference: regRef,
-          sessionId: opts.sessionId,
-          participantId: participant.id,
-          customerId: customer.id,
-          companyId: lead.companyId,
-          leadId: lead.id,
-          status: 'PENDING',
-        },
+      registration = await this.prisma.$transaction(async (tx) => {
+        const session = await tx.trainingSession.findFirst({
+          where: { id: opts.sessionId, deletedAt: null },
+        });
+        if (!session) throw new NotFoundException('Training session not found');
+        if (session.status === 'CANCELLED' || session.status === 'COMPLETED') {
+          throw new BadRequestException(
+            `Cannot convert lead onto a ${session.status} training session`,
+          );
+        }
+
+        const participantEmail = (lead.email || 'non-renseigne@innov-maroc.local').trim().toLowerCase();
+        let participant = await tx.participant.findFirst({
+          where: { email: { equals: participantEmail, mode: 'insensitive' } },
+        });
+        if (!participant) {
+          const parts = lead.fullName.trim().split(/\s+/);
+          participant = await tx.participant.create({
+            data: {
+              contactId: lead.contactId,
+              companyId: lead.companyId,
+              firstName: parts[0] || lead.fullName,
+              lastName: parts.slice(1).join(' ') || '-',
+              email: participantEmail,
+              phone: lead.phone,
+              jobTitle: lead.position,
+            },
+          });
+        }
+
+        const existingReg = await tx.registration.findFirst({
+          where: {
+            sessionId: session.id,
+            participantId: participant.id,
+            status: { not: 'CANCELLED' },
+          },
+        });
+        if (existingReg) {
+          return existingReg;
+        }
+
+        const activeCount = await tx.registration.count({
+          where: {
+            sessionId: session.id,
+            status: { in: ['PENDING', 'CONFIRMED'] },
+          },
+        });
+        const isWaitlisted = activeCount >= session.capacity;
+        const regRef = await this.nextCode('REG', () => tx.registration.count());
+
+        return tx.registration.create({
+          data: {
+            reference: regRef,
+            sessionId: session.id,
+            participantId: participant.id,
+            customerId: customer.id,
+            companyId: lead.companyId,
+            leadId: lead.id,
+            status: isWaitlisted ? 'WAITLISTED' : 'CONFIRMED',
+            confirmedAt: isWaitlisted ? null : new Date(),
+          },
+        });
       });
     }
 

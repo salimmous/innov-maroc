@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ForbiddenException,
   Injectable,
   NotFoundException,
   Optional,
@@ -201,17 +202,18 @@ export class FinanceService {
       };
     });
 
-    const netHt = Math.max(
-      0,
-      Number((rawSubtotal - Number(globalDiscountMad || 0)).toFixed(2)),
-    );
+    const discountVal = Number(globalDiscountMad || 0);
+    if (!Number.isFinite(discountVal) || discountVal < 0) {
+      throw new BadRequestException('globalDiscountMad cannot be negative');
+    }
+    const netHt = Math.max(0, Number((rawSubtotal - discountVal).toFixed(2)));
     const taxAmount = Number(((netHt * taxRatePercent) / 100).toFixed(2));
     const totalTtc = Number((netHt + taxAmount).toFixed(2));
 
     return {
       computedItems,
       subtotalHt: Number(rawSubtotal.toFixed(2)),
-      discountAmount: Number(Number(globalDiscountMad || 0).toFixed(2)),
+      discountAmount: Number(discountVal.toFixed(2)),
       taxRatePercent,
       taxAmount,
       totalTtc,
@@ -742,10 +744,13 @@ export class FinanceService {
       q.status === QuotationStatus.DRAFT ||
       q.status === QuotationStatus.PENDING_APPROVAL ||
       q.status === QuotationStatus.REJECTED ||
-      q.status === QuotationStatus.EXPIRED
+      q.status === QuotationStatus.EXPIRED ||
+      q.status === QuotationStatus.CONVERTED
     ) {
       throw new BadRequestException(
-        'Quotation must be approved (and not expired/rejected) before converting into a legal invoice',
+        q.status === QuotationStatus.CONVERTED
+          ? 'Quotation has already been converted into an invoice'
+          : 'Quotation must be approved (and not expired/rejected) before converting into a legal invoice',
       );
     }
 
@@ -968,6 +973,14 @@ export class FinanceService {
         'Invoice payment status can only transition through verified payments',
       );
     }
+    if (
+      (inv.status === InvoiceStatus.PAID || inv.status === InvoiceStatus.PARTIALLY_PAID) &&
+      (status === InvoiceStatus.CANCELLED || status === InvoiceStatus.DRAFT)
+    ) {
+      throw new BadRequestException(
+        'Cannot cancel or revert a paid/partially paid invoice; issue a legal credit note (Avoir) instead',
+      );
+    }
 
     const updated = await this.prisma.invoice.update({
       where: { id: invoiceId },
@@ -1055,6 +1068,17 @@ export class FinanceService {
       include: { items: true },
     });
     if (!parent) throw new NotFoundException('Parent invoice not found');
+    if (parent.invoiceType === InvoiceType.CREDIT_NOTE) {
+      throw new BadRequestException('Cannot issue a credit note against another credit note');
+    }
+    if (
+      parent.status === InvoiceStatus.CREDITED ||
+      parent.status === InvoiceStatus.CANCELLED
+    ) {
+      throw new BadRequestException(
+        `Invoice ${parent.reference} is already ${parent.status} and cannot receive another credit note`,
+      );
+    }
 
     const count = await this.prisma.invoice.count({
       where: { invoiceType: InvoiceType.CREDIT_NOTE },
@@ -1126,39 +1150,62 @@ export class FinanceService {
     paidAt?: string;
     notes?: string;
   }) {
-    const invoice = await this.prisma.invoice.findFirst({
-      where: { id: input.invoiceId, deletedAt: null },
-    });
-    if (!invoice) throw new NotFoundException('Invoice not found');
     const amount = Number(input.amountMad);
     if (!Number.isFinite(amount) || amount <= 0) {
       throw new BadRequestException('Payment amount must be strictly positive');
     }
-    if (
-      invoice.status === InvoiceStatus.CANCELLED ||
-      invoice.status === InvoiceStatus.CREDITED
-    ) {
-      throw new BadRequestException('Cannot record payment against a cancelled or credited invoice');
-    }
 
-    const payCount = await this.prisma.payment.count();
-    const reference = `PAY-${new Date().getFullYear()}-${String(payCount + 1).padStart(4, '0')}`;
+    return this.prisma.$transaction(async (tx) => {
+      const invoice = await tx.invoice.findFirst({
+        where: { id: input.invoiceId, deletedAt: null },
+      });
+      if (!invoice) throw new NotFoundException('Invoice not found');
+      if (
+        invoice.status === InvoiceStatus.CANCELLED ||
+        invoice.status === InvoiceStatus.CREDITED ||
+        invoice.status === InvoiceStatus.PAID
+      ) {
+        throw new BadRequestException(
+          'Cannot record payment against a paid, cancelled or credited invoice',
+        );
+      }
 
-    return this.prisma.payment.create({
-      data: {
-        reference,
-        receiptNumber: null,
-        invoiceId: invoice.id,
-        customerId: invoice.customerId,
-        amountMad: amount,
-        paymentMethod: input.paymentMethod || PaymentMethod.BANK_TRANSFER,
-        transactionRef: input.transactionRef?.trim() || null,
-        paidAt: input.paidAt ? new Date(input.paidAt) : new Date(),
-        verificationStatus: PaymentVerificationStatus.PENDING_VERIFICATION,
-        reconciled: false,
-        notes: input.notes || '',
-      },
-      include: { invoice: true, customer: true },
+      const pendingAgg = await tx.payment.aggregate({
+        where: {
+          invoiceId: invoice.id,
+          verificationStatus: {
+            in: [PaymentVerificationStatus.PENDING_VERIFICATION, PaymentVerificationStatus.VERIFIED],
+          },
+        },
+        _sum: { amountMad: true },
+      });
+      const alreadyCommitted = Number(pendingAgg._sum.amountMad ?? 0);
+      const remainingAllowable = Number((Number(invoice.totalTtc) - alreadyCommitted).toFixed(2));
+      if (amount > remainingAllowable + 0.01) {
+        throw new BadRequestException(
+          `Payment amount (${amount} MAD) exceeds remaining allowable invoice balance (${Math.max(0, remainingAllowable)} MAD)`,
+        );
+      }
+
+      const payCount = await tx.payment.count();
+      const reference = `PAY-${new Date().getFullYear()}-${String(payCount + 1).padStart(4, '0')}`;
+
+      return tx.payment.create({
+        data: {
+          reference,
+          receiptNumber: null,
+          invoiceId: invoice.id,
+          customerId: invoice.customerId,
+          amountMad: amount,
+          paymentMethod: input.paymentMethod || PaymentMethod.BANK_TRANSFER,
+          transactionRef: input.transactionRef?.trim() || null,
+          paidAt: input.paidAt ? new Date(input.paidAt) : new Date(),
+          verificationStatus: PaymentVerificationStatus.PENDING_VERIFICATION,
+          reconciled: false,
+          notes: input.notes || '',
+        },
+        include: { invoice: true, customer: true },
+      });
     });
   }
 
@@ -1168,98 +1215,108 @@ export class FinanceService {
     approve = true,
     rejectionReason?: string,
   ) {
-    const payment = await this.prisma.payment.findUnique({
-      where: { id: paymentId },
-      include: { invoice: true },
-    });
-    if (!payment) throw new NotFoundException('Payment not found');
-
-    const newStatus = approve
-      ? PaymentVerificationStatus.VERIFIED
-      : PaymentVerificationStatus.REJECTED;
-
-    let receiptNumber = payment.receiptNumber;
-    if (approve && !receiptNumber) {
-      const verifiedCount = await this.prisma.payment.count({
-        where: { receiptNumber: { not: null } },
+    return this.prisma.$transaction(async (tx) => {
+      const payment = await tx.payment.findUnique({
+        where: { id: paymentId },
+        include: { invoice: true },
       });
-      receiptNumber = `REC-${new Date().getFullYear()}-${String(verifiedCount + 1).padStart(4, '0')}`;
-    }
+      if (!payment) throw new NotFoundException('Payment not found');
+      if (payment.reconciled) {
+        throw new BadRequestException('Cannot modify an already reconciled payment');
+      }
+      if (payment.verificationStatus !== PaymentVerificationStatus.PENDING_VERIFICATION) {
+        throw new BadRequestException(
+          `Payment is already ${payment.verificationStatus} and cannot be re-verified`,
+        );
+      }
 
-    const updatedPayment = await this.prisma.payment.update({
-      where: { id: payment.id },
-      data: {
+      const newStatus = approve
+        ? PaymentVerificationStatus.VERIFIED
+        : PaymentVerificationStatus.REJECTED;
+
+      let receiptNumber = payment.receiptNumber;
+      if (approve && !receiptNumber) {
+        const verifiedCount = await tx.payment.count({
+          where: { receiptNumber: { not: null } },
+        });
+        receiptNumber = `REC-${new Date().getFullYear()}-${String(verifiedCount + 1).padStart(4, '0')}`;
+      }
+
+      const updatedPayment = await tx.payment.update({
+        where: { id: payment.id },
+        data: {
+          verificationStatus: newStatus,
+          receiptNumber: approve ? receiptNumber : null,
+          rejectionReason: approve ? null : rejectionReason || 'Rejete lors du controle tresorerie',
+          verifiedById: verifierUserId,
+          verifiedAt: new Date(),
+        },
+      });
+
+      const verifiedAgg = await tx.payment.aggregate({
+        where: {
+          invoiceId: payment.invoiceId,
+          verificationStatus: PaymentVerificationStatus.VERIFIED,
+        },
+        _sum: { amountMad: true },
+      });
+
+      const totalPaid = Number(verifiedAgg._sum.amountMad ?? 0);
+      const totalTtc = Number(payment.invoice.totalTtc);
+      const balanceDue = Math.max(0, Number((totalTtc - totalPaid).toFixed(2)));
+
+      let invoiceStatus = payment.invoice.status;
+      let paidVerifiedAt: Date | null = payment.invoice.paidVerifiedAt;
+      let paidVerifiedById: string | null = payment.invoice.paidVerifiedById;
+
+      if (totalPaid >= totalTtc && totalTtc > 0) {
+        invoiceStatus = InvoiceStatus.PAID;
+        paidVerifiedAt = new Date();
+        paidVerifiedById = verifierUserId;
+      } else if (totalPaid > 0) {
+        invoiceStatus = InvoiceStatus.PARTIALLY_PAID;
+      } else if (payment.invoice.dueDate < new Date()) {
+        invoiceStatus = InvoiceStatus.OVERDUE;
+      } else {
+        invoiceStatus = InvoiceStatus.ISSUED;
+      }
+
+      const updatedInvoice = await tx.invoice.update({
+        where: { id: payment.invoiceId },
+        data: {
+          paidAmountMad: totalPaid,
+          balanceDueMad: balanceDue,
+          status: invoiceStatus,
+          paidVerifiedAt,
+          paidVerifiedById,
+        },
+      });
+
+      if (approve) {
+        await tx.registration.updateMany({
+          where: { invoiceId: payment.invoiceId },
+          data: {
+            paymentStatus: invoiceStatus === InvoiceStatus.PAID ? 'PAID' : 'PARTIAL',
+          },
+        });
+
+        await tx.activity.create({
+          data: {
+            type: ActivityType.PAYMENT_RECEIVED,
+            summary: `Reglement ${payment.reference} verifie (${payment.amountMad} MAD, recu ${updatedPayment.receiptNumber}) sur facture ${updatedInvoice.reference}`,
+            actorUserId: verifierUserId,
+            customerId: payment.customerId,
+          },
+        });
+      }
+
+      return {
+        paymentId: payment.id,
+        receiptNumber: updatedPayment.receiptNumber,
         verificationStatus: newStatus,
-        receiptNumber: approve ? receiptNumber : null,
-        rejectionReason: approve ? null : rejectionReason || 'Rejete lors du controle tresorerie',
-        verifiedById: verifierUserId,
-        verifiedAt: new Date(),
-      },
+        invoice: updatedInvoice,
+      };
     });
-
-    const verifiedAgg = await this.prisma.payment.aggregate({
-      where: {
-        invoiceId: payment.invoiceId,
-        verificationStatus: PaymentVerificationStatus.VERIFIED,
-      },
-      _sum: { amountMad: true },
-    });
-
-    const totalPaid = Number(verifiedAgg._sum.amountMad ?? 0);
-    const totalTtc = Number(payment.invoice.totalTtc);
-    const balanceDue = Math.max(0, Number((totalTtc - totalPaid).toFixed(2)));
-
-    let invoiceStatus = payment.invoice.status;
-    let paidVerifiedAt: Date | null = payment.invoice.paidVerifiedAt;
-    let paidVerifiedById: string | null = payment.invoice.paidVerifiedById;
-
-    if (totalPaid >= totalTtc && totalTtc > 0) {
-      invoiceStatus = InvoiceStatus.PAID;
-      paidVerifiedAt = new Date();
-      paidVerifiedById = verifierUserId;
-    } else if (totalPaid > 0) {
-      invoiceStatus = InvoiceStatus.PARTIALLY_PAID;
-    } else if (payment.invoice.dueDate < new Date()) {
-      invoiceStatus = InvoiceStatus.OVERDUE;
-    } else {
-      invoiceStatus = InvoiceStatus.ISSUED;
-    }
-
-    const updatedInvoice = await this.prisma.invoice.update({
-      where: { id: payment.invoiceId },
-      data: {
-        paidAmountMad: totalPaid,
-        balanceDueMad: balanceDue,
-        status: invoiceStatus,
-        paidVerifiedAt,
-        paidVerifiedById,
-      },
-    });
-
-    if (approve) {
-      await this.prisma.registration.updateMany({
-        where: { invoiceId: payment.invoiceId },
-        data: {
-          paymentStatus: invoiceStatus === InvoiceStatus.PAID ? 'PAID' : 'PARTIAL',
-        },
-      });
-
-      await this.prisma.activity.create({
-        data: {
-          type: ActivityType.PAYMENT_RECEIVED,
-          summary: `Reglement ${payment.reference} verifie (${payment.amountMad} MAD, recu ${updatedPayment.receiptNumber}) sur facture ${updatedInvoice.reference}`,
-          actorUserId: verifierUserId,
-          customerId: payment.customerId,
-        },
-      });
-    }
-
-    return {
-      paymentId: payment.id,
-      receiptNumber: updatedPayment.receiptNumber,
-      verificationStatus: newStatus,
-      invoice: updatedInvoice,
-    };
   }
 
   async reconcilePayment(
@@ -1487,6 +1544,7 @@ export class FinanceService {
       notes?: string;
     },
     actorUserId: string,
+    canApprove = false,
   ) {
     const ht = Number(input.amountHt);
     if (!Number.isFinite(ht) || ht <= 0) {
@@ -1497,7 +1555,15 @@ export class FinanceService {
     const totalTtc = Number((ht + taxAmount).toFixed(2));
     const count = await this.prisma.expense.count();
     const reference = `EXP-${new Date().getFullYear()}-${String(count + 1).padStart(4, '0')}`;
-    const status = input.status || ExpenseStatus.PAID;
+    const status = input.status || ExpenseStatus.DRAFT;
+    if (
+      (status === ExpenseStatus.APPROVED || status === ExpenseStatus.PAID) &&
+      !canApprove
+    ) {
+      throw new ForbiddenException(
+        'Creating an expense directly as APPROVED or PAID requires finance:approve permission',
+      );
+    }
 
     const expense = await this.prisma.expense.create({
       data: {

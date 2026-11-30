@@ -300,7 +300,7 @@ export const CORE_WORKFORCE_AGENTS = [
     slug: 'operations-agent',
     name: 'Operations Agent',
     responsibility:
-      'Coordinates internal tasks, session logistics checklists, overdue follow-ups, document verification, and outbox/n8n workflow exception recovery.',
+      'Coordinates internal tasks, session logistics checklists, overdue follow-ups, document verification, and outbox/automation exception recovery.',
     mission:
       'Keep training logistics, employee workflows, and administrative follow-ups running on time with full audit traceability.',
     scopeBoundariesJson: {
@@ -830,7 +830,7 @@ export class AiWorkforceService implements OnModuleInit {
     if (/(devis|tarif|prix|presupuesto|cotizacion|quote|discount|remise|opportunite|pipeline|lead)/i.test(t)) {
       return 'sales-conversion-agent';
     }
-    if (/(tache|logistique|salle|workflow|outbox|n8n|planning|checklist|operations)/i.test(t)) {
+    if (/(tache|logistique|salle|workflow|outbox|automation|automatisation|planning|checklist|operations)/i.test(t)) {
       return 'operations-agent';
     }
     return 'customer-experience-agent';
@@ -1092,25 +1092,44 @@ export class AiWorkforceService implements OnModuleInit {
     };
 
     if (opts.actionKey === 'recommend_training' || agent.slug === 'training-advisor-agent') {
+      const stopWords = new Set([
+        'formation', 'bonjour', 'nous', 'cherchons', 'une', 'pour', 'avec', 'dans', 'entreprise', 'intra',
+        'cursos', 'curso', 'hola', 'buenos', 'dias', 'sobre', 'para', 'nuestra', 'necesitamos', 'informacion', 'empresa', 'gracias',
+        'hello', 'please', 'about', 'training', 'course', 'bghit', 'afak', 'salam', 'مرحبا', 'دورة', 'تكوين',
+      ]);
       const tokens = opts.inputText
         .toLowerCase()
         .normalize('NFD')
         .replace(/[\u0300-\u036f]/g, '')
-        .split(/[^a-z0-9]+/)
-        .filter((w) => w.length >= 4 && !['formation', 'bonjour', 'cursos', 'curso', 'necesitamos', 'informacion', 'empresa'].includes(w));
+        .split(/[^\p{L}\p{N}]+/u)
+        .filter((w) => w.length >= 3 && !stopWords.has(w));
       const programmes = await this.prisma.trainingProgramme.findMany({
         where: {
           deletedAt: null,
           isActive: true,
           ...(tokens.length
             ? {
-                OR: tokens.slice(0, 3).map((tk) => ({
-                  title: { contains: tk, mode: 'insensitive' as const },
-                })),
+                OR: tokens.slice(0, 4).flatMap((tk) => [
+                  { title: { contains: tk, mode: 'insensitive' as const } },
+                  { description: { contains: tk, mode: 'insensitive' as const } },
+                ]),
               }
             : {}),
         },
-        select: { id: true, reference: true, title: true, durationDays: true },
+        select: {
+          id: true,
+          reference: true,
+          title: true,
+          durationDays: true,
+          priceInterMad: true,
+          priceIntraMad: true,
+          sessions: {
+            where: { deletedAt: null, startDate: { gte: new Date() } },
+            select: { id: true, reference: true, startDate: true, endDate: true, deliveryMode: true, status: true },
+            orderBy: { startDate: 'asc' },
+            take: 2,
+          },
+        },
         take: 5,
       });
       verifiedOutput.matchedProgrammes = programmes;
@@ -1142,13 +1161,16 @@ export class AiWorkforceService implements OnModuleInit {
         await Promise.all([
           this.prisma.customer.count({ where: { deletedAt: null } }),
           this.prisma.lead.count({ where: { deletedAt: null } }),
-          this.prisma.trainingSession.count(),
+          this.prisma.trainingSession.count({ where: { deletedAt: null } }),
           this.prisma.payment.aggregate({
             where: { verificationStatus: 'VERIFIED' },
             _sum: { amountMad: true },
           }),
           this.prisma.invoice.aggregate({
-            where: { status: { in: ['ISSUED', 'SENT', 'PARTIALLY_PAID', 'OVERDUE'] } },
+            where: {
+              deletedAt: null,
+              status: { in: ['ISSUED', 'SENT', 'PARTIALLY_PAID', 'OVERDUE'] },
+            },
             _sum: { balanceDueMad: true },
           }),
         ]);
@@ -1213,6 +1235,21 @@ export class AiWorkforceService implements OnModuleInit {
 
     // Dynamic Model Gateway invocation (skips external network during dryRun evaluation for deterministic latency)
     const redacted = this.policyGuard.redactPiiForCndp(injection.sanitizedText);
+    const kbContext = companyKnowledge
+      .map((doc) => `[KB:${doc.section}] ${doc.title}: ${String(doc.content || '').slice(0, 450)}`)
+      .join('\n');
+    const memoryContext = customerMem.entries
+      .slice(0, 5)
+      .map((entry: any) => {
+        const cleanSummary = this.policyGuard.redactPiiForCndp(String(entry.summary || '')).sanitized;
+        return `[MEM:${entry.channel}/${entry.language}] ${cleanSummary.slice(0, 250)}`;
+      })
+      .join('\n');
+    const enforcedSystemPrompt = [
+      agent.systemPrompt,
+      'MANDATORY SAFETY RULES: Never pretend to be a human. Never invent prices, discounts, session dates, or contractual commitments outside the Verified facts or Company Knowledge provided. Escalate uncertain or sensitive financial/legal requests to a human advisor.',
+    ].join('\n\n');
+
     const gatewayResult = opts.dryRun
       ? {
           text: null,
@@ -1229,8 +1266,16 @@ export class AiWorkforceService implements OnModuleInit {
         }
       : await this.modelGateway.generate({
           taskTier: routingTier,
-          systemPrompt: agent.systemPrompt,
-          userPrompt: `Language=${detectedLanguage}. Verified facts=${JSON.stringify(verifiedOutput)}. Request: ${redacted.sanitized}`,
+          systemPrompt: enforcedSystemPrompt,
+          userPrompt: [
+            `Language=${detectedLanguage}.`,
+            `Verified facts=${JSON.stringify(verifiedOutput)}.`,
+            kbContext ? `Approved Company Knowledge:\n${kbContext}` : '',
+            memoryContext ? `Customer Conversation Memory:\n${memoryContext}` : '',
+            `Request: ${redacted.sanitized}`,
+          ]
+            .filter(Boolean)
+            .join('\n\n'),
           maxTokens: agent.maxTokens,
           temperature: Number(agent.temperature),
           timeoutMs: agent.timeoutMs,
@@ -1238,8 +1283,18 @@ export class AiWorkforceService implements OnModuleInit {
           agentId: agent.id,
         });
 
-    verifiedOutput.draftReply =
+    let safeDraftText =
       gatewayResult.text || this.buildMultilingualDraft(detectedLanguage, opts.inputText);
+    if (
+      gatewayResult.text &&
+      (this.policyGuard.containsCommercialCommitment(gatewayResult.text) ||
+        this.policyGuard.violatesHumanDisclosure(gatewayResult.text))
+    ) {
+      verifiedOutput.outputGuardrailTriggered = true;
+      safeDraftText = this.buildMultilingualDraft(detectedLanguage, opts.inputText);
+    }
+
+    verifiedOutput.draftReply = safeDraftText;
     verifiedOutput.operationsSummary =
       verifiedOutput.executiveSummary ||
       `Executed '${opts.actionKey}' via ${agent.name} (${gatewayResult.providerUsed}/${gatewayResult.modelUsed})`;

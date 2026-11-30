@@ -6,7 +6,7 @@ import { AppModule } from '../src/app.module';
 import { PrismaService } from '../src/common/prisma/prisma.service';
 import { runSeed } from '../prisma/seed';
 
-describe('INNOV MAROC OS - Master Production AI Workforce, 5-Lang Evals, Outbox & n8n (E2E)', () => {
+describe('INNOV MAROC OS - Master Production AI Workforce, 5-Lang Evals, Outbox & Native Webhooks (E2E)', () => {
   let app: INestApplication;
   let prisma: PrismaService;
   let accessToken: string;
@@ -16,7 +16,7 @@ describe('INNOV MAROC OS - Master Production AI Workforce, 5-Lang Evals, Outbox 
       process.env.TEST_DATABASE_URL ||
       'postgresql://salim@localhost:5432/innov_maroc_os_test?schema=public';
     process.env.REDIS_ENABLED = 'false';
-    process.env.N8N_WEBHOOK_SECRET = 'test-n8n-production-secret-2026';
+    process.env.INBOUND_WEBHOOK_SECRET = 'test-inbound-production-secret-2026';
     process.env.META_APP_SECRET = 'test-meta-app-secret-2026';
     await runSeed();
 
@@ -24,13 +24,13 @@ describe('INNOV MAROC OS - Master Production AI Workforce, 5-Lang Evals, Outbox 
       imports: [AppModule],
     }).compile();
 
-    app = moduleFixture.createNestApplication();
+    app = moduleFixture.createNestApplication({ rawBody: true });
     app.setGlobalPrefix('api/v1');
     app.useGlobalPipes(
       new ValidationPipe({
         whitelist: true,
         transform: true,
-        forbidNonWhitelisted: false,
+        forbidNonWhitelisted: true,
       }),
     );
     await app.init();
@@ -214,7 +214,7 @@ describe('INNOV MAROC OS - Master Production AI Workforce, 5-Lang Evals, Outbox 
     expect(telemetryRes.body.data.summary.injectionBlockedCount).toBeGreaterThanOrEqual(1);
   });
 
-  it('persists idempotent Transactional Outbox events, enforces HMAC signatures on n8n & WhatsApp webhooks, and supports DLQ replay', async () => {
+  it('persists idempotent Transactional Outbox events, dispatches natively, enforces HMAC signatures on signed & WhatsApp webhooks, and supports DLQ replay', async () => {
     const idemKey = `e2e-outbox-${Date.now()}`;
     const first = await request(app.getHttpServer())
       .post('/api/v1/integrations/outbox/enqueue')
@@ -243,35 +243,41 @@ describe('INNOV MAROC OS - Master Production AI Workforce, 5-Lang Evals, Outbox 
     expect(dup.body.data.deduplicated).toBe(true);
     expect(dup.body.data.event.id).toBe(first.body.data.event.id);
 
-    // Forged n8n signature must be rejected with 401
-    const n8nPayload = {
-      eventId: `n8n-evt-${Date.now()}`,
-      workflowName: 'innov-outbox-lead-router',
+    const dispatched = await request(app.getHttpServer())
+      .post('/api/v1/integrations/outbox/dispatch')
+      .set('Authorization', `Bearer ${accessToken}`)
+      .expect(201);
+    expect(dispatched.body.data.delivered).toBeGreaterThanOrEqual(1);
+
+    // Forged inbound webhook signature must be rejected with 401
+    const signedPayload = {
+      eventId: `signed-evt-${Date.now()}`,
+      workflowName: 'innov-native-lead-router',
       actionType: 'ENRICHMENT_COMPLETE',
       data: { verified: true },
     };
     await request(app.getHttpServer())
-      .post('/api/v1/integrations/webhooks/n8n')
-      .set('x-n8n-signature', 'forged-signature')
-      .send(n8nPayload)
+      .post('/api/v1/integrations/webhooks/signed')
+      .set('x-innov-signature', 'forged-signature')
+      .send(signedPayload)
       .expect(401);
 
     // Valid HMAC-SHA256 signature accepted and deduplicated on replay
-    const validSig = createHmac('sha256', 'test-n8n-production-secret-2026')
-      .update(JSON.stringify(n8nPayload))
+    const validSig = createHmac('sha256', 'test-inbound-production-secret-2026')
+      .update(JSON.stringify(signedPayload))
       .digest('hex');
 
     const ok1 = await request(app.getHttpServer())
-      .post('/api/v1/integrations/webhooks/n8n')
-      .set('x-n8n-signature', validSig)
-      .send(n8nPayload)
+      .post('/api/v1/integrations/webhooks/signed')
+      .set('x-innov-signature', validSig)
+      .send(signedPayload)
       .expect(200);
     expect(ok1.body.data.deduplicated).toBe(false);
 
     const ok2 = await request(app.getHttpServer())
-      .post('/api/v1/integrations/webhooks/n8n')
-      .set('x-n8n-signature', validSig)
-      .send(n8nPayload)
+      .post('/api/v1/integrations/webhooks/signed')
+      .set('x-innov-signature', validSig)
+      .send(signedPayload)
       .expect(200);
     expect(ok2.body.data.deduplicated).toBe(true);
 
@@ -287,5 +293,26 @@ describe('INNOV MAROC OS - Master Production AI Workforce, 5-Lang Evals, Outbox 
       .post(`/api/v1/integrations/outbox/${first.body.data.event.id}/replay`)
       .set('Authorization', `Bearer ${accessToken}`)
       .expect(201);
+
+    // Strict ValidationPipe rejects unexpected properties on DTO endpoints (forbidNonWhitelisted)
+    await request(app.getHttpServer())
+      .post('/api/v1/auth/login')
+      .send({
+        email: 'admin@innov-maroc.com',
+        password: process.env.INITIAL_ADMIN_PASSWORD || 'InnovMaroc2026!',
+        unexpectedEscalationField: 'SUPER_ADMIN',
+      })
+      .expect(400);
+
+    await request(app.getHttpServer())
+      .post('/api/v1/automations/trigger')
+      .set('Authorization', `Bearer ${accessToken}`)
+      .send({
+        triggerType: 'NEW_WEBSITE_LEAD',
+        eventKey: 'e2e-strict-dto-test',
+        payload: { email: 'dto@test.ma' },
+        hackedField: true,
+      })
+      .expect(400);
   });
 });

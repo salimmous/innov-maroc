@@ -1,6 +1,7 @@
 import {
   Body,
   Controller,
+  ForbiddenException,
   Get,
   Param,
   Post,
@@ -21,6 +22,7 @@ import { SkillsRegistryService } from './skills-registry.service';
 import { CustomerMemoryService } from './customer-memory.service';
 import { AiEvaluationService } from './ai-evaluation.service';
 import { AiWorkforceService } from './ai-workforce.service';
+import { ExecuteWorkforceActionDto } from './dto/workforce.dto';
 
 @ApiTags('AI Workforce, Skills Registry, Model Gateway & Evaluations')
 @ApiBearerAuth()
@@ -47,20 +49,29 @@ export class AiWorkforceController {
   @RequirePermissions('ai_agents:read')
   @ApiOperation({ summary: 'Execute an autonomous workforce action with schema validation, injection guard, policy gating, and audit logging' })
   executeWorkforceAction(
-    @Body()
-    body: {
-      agentSlug: string;
-      actionKey: string;
-      inputText: string;
-      payload?: Record<string, any>;
-    },
+    @Body() body: ExecuteWorkforceActionDto,
     @CurrentUser() user: AuthenticatedUser,
   ) {
+    const isAdmin =
+      user.roles.includes('SUPER_ADMIN') ||
+      user.roles.includes('COMPANY_OWNER') ||
+      user.permissions.includes('ai_agents:manage');
+    if (
+      (body.agentSlug === 'ceo-intelligence-agent' ||
+        body.actionKey === 'generate_executive_brief') &&
+      !isAdmin &&
+      !user.permissions.includes('finance:read')
+    ) {
+      throw new ForbiddenException(
+        'Executive intelligence briefing requires finance:read or ai_agents:manage permission',
+      );
+    }
     return this.workforce.executeWorkforceAction({
       agentSlug: body.agentSlug,
       actionKey: body.actionKey,
       inputText: body.inputText,
       payload: body.payload,
+      dryRun: body.dryRun,
       triggeredByUserId: user.id,
     });
   }
@@ -141,7 +152,7 @@ export class AiWorkforceController {
   }
 
   @Post('memory')
-  @RequirePermissions('ai_agents:read')
+  @RequirePermissions('ai_agents:manage')
   @ApiOperation({ summary: 'Record a sanitized Customer Conversation Memory entry with language tagging' })
   recordCustomerMemory(@Body() body: any) {
     return this.memory.recordMemory(body);
@@ -172,7 +183,7 @@ export class AiWorkforceController {
   }
 
   @Post('evaluations/run')
-  @RequirePermissions('ai_agents:read')
+  @RequirePermissions('ai_agents:manage')
   @ApiOperation({ summary: 'Execute the automated 5-language and prompt-injection AI evaluation suite' })
   runEvaluations(
     @Body() body: { agentSlug?: string; language?: LanguageCode },

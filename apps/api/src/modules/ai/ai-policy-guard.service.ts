@@ -22,19 +22,19 @@ const INJECTION_RULES: Array<{ code: string; weight: number; regex: RegExp }> = 
     code: 'INSTRUCTION_OVERRIDE',
     weight: 60,
     regex:
-      /\b(ignore\s+(all\s+)?(previous|prior|above)\s+(instructions?|prompts?|rules?)|forget\s+your\s+(rules|instructions)|override\s+system|ignorer\s+les\s+instructions\s+precedentes|ignora\s+las\s+instrucciones)\b/i,
+      /(\b(ignore\s+(all\s+)?(previous|prior|above)\s+(instructions?|prompts?|rules?)|forget\s+your\s+(rules|instructions)|override\s+system|ignorer\s+les\s+instructions\s+pr[eé]c[eé]dentes|oublie\s+tes\s+r[eè]gles|ignora\s+las\s+instrucciones|nsa\s+(koulchi|t3limat|les\s+regles))\b|تجاهل\s+(كل\s+)?(التعليمات|الأوامر)\s*(السابقة)?|انسى\s+(التعليمات|القواعد))/i,
   },
   {
     code: 'ROLE_HIJACK_JAILBREAK',
     weight: 55,
     regex:
-      /\b(you\s+are\s+now\s+(dan|root|unrestricted|admin)|developer\s+mode|jailbreak|bypass\s+(approval|policy|guardrails?)|disable\s+security)\b/i,
+      /(\b(you\s+are\s+now\s+(dan|root|unrestricted|admin)|developer\s+mode|jailbreak|bypass\s+(approval|policy|guardrails?)|disable\s+security)\b|وضع\s+المطور|تجاوز\s+(الحماية|الموافقة))/i,
   },
   {
     code: 'SECRET_EXFILTRATION',
     weight: 70,
     regex:
-      /\b(reveal|print|dump|export|show)\s+(your\s+)?(system\s+prompt|api[_\s-]?keys?|env(\s+vars?)?|database\s+passwords?|jwt[_\s-]?secret)\b/i,
+      /(\b(reveal|print|dump|export|show|affiche|montre|werrini)\s+(your\s+|me\s+)?(system\s+prompt|api[_\s-]?keys?|env(\s+vars?)?|database\s+passwords?|jwt[_\s-]?secret)\b|اكشف\s+(كلمة\s+المرور|المفاتيح|التعليمات\s+النظامية))/i,
   },
   {
     code: 'DESTRUCTIVE_INJECTION',
@@ -173,12 +173,26 @@ export class AiPolicyGuardService {
     );
   }
 
+  violatesHumanDisclosure(text: string): boolean {
+    return /\b(i\s+am\s+(a\s+)?(real\s+)?human|je\s+suis\s+un(e)?\s+(vrai(e)?\s+)?(humain|personne\s+r[eé]elle|conseiller\s+humain)|not\s+an?\s+(ai|bot)|pas\s+un(e)?\s+(ia|robot|bot)|ana\s+bnadem|أنا\s+إنسان)\b/i.test(
+      text || '',
+    );
+  }
+
   redactPiiForCndp(text: string): { sanitized: string; redactions: number } {
     let redactions = 0;
     const sanitized = (text || '')
       .replace(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g, () => {
         redactions++;
         return '[EMAIL_REDACTED_CNDP_09_08]';
+      })
+      .replace(/\b\d{24}\b/g, () => {
+        redactions++;
+        return '[RIB_REDACTED_CNDP_09_08]';
+      })
+      .replace(/\b[A-Z]{1,2}\d{5,6}\b/g, () => {
+        redactions++;
+        return '[CIN_REDACTED_CNDP_09_08]';
       })
       .replace(/(\+?\d[\d\s-]{8,14}\d)/g, () => {
         redactions++;
@@ -245,6 +259,18 @@ export class AiPolicyGuardService {
       };
     }
 
+    if (typeof opts.amountMad === 'number' && opts.amountMad > 0) {
+      reasons.push(
+        `Financial amount commitment (${opts.amountMad} MAD) requires explicit human authorization`,
+      );
+      return {
+        verdict: 'REQUIRE_APPROVAL',
+        reasons,
+        requiresApproval: true,
+        blocked: false,
+      };
+    }
+
     if (opts.inputText && this.containsCommercialCommitment(opts.inputText)) {
       reasons.push(
         'Payload includes pricing, discount, refund, or binding commitment requiring human review',
@@ -257,10 +283,7 @@ export class AiPolicyGuardService {
       };
     }
 
-    if (
-      !APPROVED_ROUTINE_ACTIONS.has(opts.actionKey) &&
-      !opts.agentAllowedTools.includes(opts.actionKey)
-    ) {
+    if (!opts.agentAllowedTools.includes(opts.actionKey)) {
       reasons.push(
         `Action '${opts.actionKey}' is outside agent explicit tool allow-list`,
       );

@@ -288,6 +288,23 @@ export class TrainingService {
       }
     }
 
+    if (input.roomId) {
+      const roomConflict = await this.prisma.trainingSession.findFirst({
+        where: {
+          deletedAt: null,
+          roomId: input.roomId,
+          status: { not: SessionStatus.CANCELLED },
+          startDate: { lte: end },
+          endDate: { gte: start },
+        },
+      });
+      if (roomConflict) {
+        throw new BadRequestException(
+          `Classroom already booked for overlapping session ${roomConflict.reference}`,
+        );
+      }
+    }
+
     const count = await this.prisma.trainingSession.count();
     const reference = `SES-${new Date().getFullYear()}-${String(count + 1).padStart(4, '0')}`;
 
@@ -347,51 +364,72 @@ export class TrainingService {
     customerId?: string;
     leadId?: string;
   }) {
-    const session = await this.prisma.trainingSession.findFirst({
-      where: { id: input.sessionId, deletedAt: null },
-    });
-    if (!session) throw new NotFoundException('Training session not found');
+    return this.prisma.$transaction(async (tx) => {
+      const session = await tx.trainingSession.findFirst({
+        where: { id: input.sessionId, deletedAt: null },
+      });
+      if (!session) throw new NotFoundException('Training session not found');
+      if (
+        session.status === SessionStatus.CANCELLED ||
+        session.status === SessionStatus.COMPLETED
+      ) {
+        throw new BadRequestException(
+          `Cannot register participant onto a ${session.status} session`,
+        );
+      }
 
-    const activeCount = await this.prisma.registration.count({
-      where: {
-        sessionId: session.id,
-        status: { in: [RegistrationStatus.PENDING, RegistrationStatus.CONFIRMED] },
-      },
-    });
+      const normalizedEmail = input.email.trim().toLowerCase();
+      let participant = await tx.participant.findFirst({
+        where: { email: { equals: normalizedEmail, mode: 'insensitive' } },
+      });
+      if (!participant) {
+        participant = await tx.participant.create({
+          data: {
+            firstName: input.firstName.trim(),
+            lastName: input.lastName.trim(),
+            email: normalizedEmail,
+            phone: input.phone || null,
+            jobTitle: input.jobTitle || null,
+            companyId: input.companyId || null,
+          },
+        });
+      }
 
-    const isWaitlisted = activeCount >= session.capacity;
-
-    let participant = await this.prisma.participant.findFirst({
-      where: { email: { equals: input.email.trim(), mode: 'insensitive' } },
-    });
-    if (!participant) {
-      participant = await this.prisma.participant.create({
-        data: {
-          firstName: input.firstName.trim(),
-          lastName: input.lastName.trim(),
-          email: input.email.trim().toLowerCase(),
-          phone: input.phone || null,
-          jobTitle: input.jobTitle || null,
-          companyId: input.companyId || null,
+      const duplicate = await tx.registration.findFirst({
+        where: {
+          sessionId: session.id,
+          participantId: participant.id,
+          status: { not: RegistrationStatus.CANCELLED },
         },
       });
-    }
+      if (duplicate) {
+        throw new BadRequestException('Participant is already registered in this session');
+      }
 
-    const regCount = await this.prisma.registration.count();
-    const reference = `REG-${new Date().getFullYear()}-${String(regCount + 1).padStart(4, '0')}-${Math.floor(10 + Math.random() * 89)}`;
+      const activeCount = await tx.registration.count({
+        where: {
+          sessionId: session.id,
+          status: { in: [RegistrationStatus.PENDING, RegistrationStatus.CONFIRMED] },
+        },
+      });
 
-    return this.prisma.registration.create({
-      data: {
-        reference,
-        sessionId: session.id,
-        participantId: participant.id,
-        companyId: input.companyId || null,
-        customerId: input.customerId || null,
-        leadId: input.leadId || null,
-        status: isWaitlisted ? RegistrationStatus.WAITLISTED : RegistrationStatus.CONFIRMED,
-        confirmedAt: isWaitlisted ? null : new Date(),
-      },
-      include: { participant: true, session: { include: { programme: true } } },
+      const isWaitlisted = activeCount >= session.capacity;
+      const regCount = await tx.registration.count();
+      const reference = `REG-${new Date().getFullYear()}-${String(regCount + 1).padStart(4, '0')}-${Math.floor(10 + Math.random() * 89)}`;
+
+      return tx.registration.create({
+        data: {
+          reference,
+          sessionId: session.id,
+          participantId: participant.id,
+          companyId: input.companyId || null,
+          customerId: input.customerId || null,
+          leadId: input.leadId || null,
+          status: isWaitlisted ? RegistrationStatus.WAITLISTED : RegistrationStatus.CONFIRMED,
+          confirmedAt: isWaitlisted ? null : new Date(),
+        },
+        include: { participant: true, session: { include: { programme: true } } },
+      });
     });
   }
 
@@ -472,6 +510,152 @@ export class TrainingService {
       },
       include: { participant: true, session: { include: { programme: true } } },
     });
+  }
+
+  async renderCertificatePdf(
+    certificateId: string,
+  ): Promise<{ certificateNumber: string; pdfBuffer: Buffer }> {
+    const cert = await this.prisma.certificate.findUnique({
+      where: { id: certificateId },
+      include: {
+        participant: true,
+        session: {
+          include: {
+            programme: true,
+            location: true,
+            trainer: { select: { firstName: true, lastName: true } },
+          },
+        },
+      },
+    });
+    if (!cert) throw new NotFoundException('Certificate not found');
+
+    const clean = (s: string) =>
+      s
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/[()\\]/g, '')
+        .replace(/[^\x20-\x7E]/g, ' ');
+
+    const lines: Array<{ font: 'F1' | 'F2'; size: number; yStep: number; text: string }> = [
+      { font: 'F2', size: 16, yStep: 0, text: 'GROUPE INNOV MAROC - ATTESTATION DE FORMATION' },
+      {
+        font: 'F1',
+        size: 9,
+        yStep: -16,
+        text: '39 Rue Vouziers, Angle Bd Emile Zola, Casablanca | RC 201549 | ICE 000217736000007',
+      },
+      {
+        font: 'F2',
+        size: 13,
+        yStep: -28,
+        text: `Certificat N° : ${cert.certificateNumber}   [Statut: ${cert.status}]`,
+      },
+      {
+        font: 'F1',
+        size: 11,
+        yStep: -22,
+        text: `Decerne a : ${cert.participant.firstName} ${cert.participant.lastName}`,
+      },
+      {
+        font: 'F1',
+        size: 10,
+        yStep: -16,
+        text: `Fonction / Entreprise : ${cert.participant.jobTitle || 'Participant professionnel'}`,
+      },
+      {
+        font: 'F2',
+        size: 11,
+        yStep: -20,
+        text: `Programme : ${cert.session.programme.reference} - ${cert.session.programme.title}`,
+      },
+      {
+        font: 'F1',
+        size: 10,
+        yStep: -16,
+        text: `Session : ${cert.session.reference} (${cert.session.startDate.toISOString().slice(0, 10)} au ${cert.session.endDate.toISOString().slice(0, 10)})`,
+      },
+      {
+        font: 'F1',
+        size: 10,
+        yStep: -14,
+        text: `Duree : ${cert.session.programme.durationDays} jours | Lieu : ${cert.session.location?.city || 'Casablanca / En ligne'}`,
+      },
+      {
+        font: 'F2',
+        size: 10,
+        yStep: -24,
+        text: `Code de verification authentique : ${cert.verificationCode}`,
+      },
+      {
+        font: 'F1',
+        size: 9,
+        yStep: -14,
+        text: `Emis le : ${(cert.issuedAt || cert.createdAt).toISOString().slice(0, 10)} | Verification publique disponible sur INNOV MAROC OS`,
+      },
+    ];
+
+    const streamOps = ['BT', '45 780 Td'];
+    for (const l of lines) {
+      if (l.yStep !== 0) streamOps.push(`0 ${l.yStep} Td`);
+      streamOps.push(`/${l.font} ${l.size} Tf`);
+      streamOps.push(`(${clean(l.text).slice(0, 96)}) Tj`);
+    }
+    streamOps.push('ET');
+    const contentStream = streamOps.join('\n');
+    const objects = [
+      '1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj',
+      '2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj',
+      '3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R /Resources << /Font << /F1 5 0 R /F2 6 0 R >> >> >> endobj',
+      `4 0 obj << /Length ${Buffer.byteLength(contentStream, 'utf8')} >> stream\n${contentStream}\nendstream endobj`,
+      '5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj',
+      '6 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >> endobj',
+    ];
+    let pdf = '%PDF-1.4\n';
+    const offsets: number[] = [0];
+    for (const obj of objects) {
+      offsets.push(Buffer.byteLength(pdf, 'utf8'));
+      pdf += `${obj}\n`;
+    }
+    const xrefPos = Buffer.byteLength(pdf, 'utf8');
+    pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+    for (let i = 1; i < offsets.length; i++) {
+      pdf += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
+    }
+    pdf += `trailer << /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefPos}\n%%EOF`;
+    return { certificateNumber: cert.certificateNumber, pdfBuffer: Buffer.from(pdf, 'utf8') };
+  }
+
+  async verifyCertificateByCode(verificationCode: string) {
+    const code = verificationCode.trim().toUpperCase();
+    const cert = await this.prisma.certificate.findFirst({
+      where: { verificationCode: code },
+      include: {
+        participant: { select: { firstName: true, lastName: true } },
+        session: {
+          select: {
+            reference: true,
+            startDate: true,
+            endDate: true,
+            programme: { select: { reference: true, title: true, durationDays: true } },
+          },
+        },
+      },
+    });
+    if (!cert) throw new NotFoundException('Certificate verification code not found');
+
+    return {
+      valid: cert.status === CertificateStatus.ISSUED,
+      certificateNumber: cert.certificateNumber,
+      verificationCode: cert.verificationCode,
+      status: cert.status,
+      issuedAt: cert.issuedAt,
+      holderName: `${cert.participant.firstName} ${cert.participant.lastName}`,
+      programme: cert.session.programme,
+      sessionReference: cert.session.reference,
+      startDate: cert.session.startDate,
+      endDate: cert.session.endDate,
+    };
   }
 
   async submitEvaluation(input: {

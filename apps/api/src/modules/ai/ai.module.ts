@@ -8,6 +8,7 @@ import {
   Logger,
   Module,
   NotFoundException,
+  Optional,
   Param,
   Patch,
   Post,
@@ -26,7 +27,6 @@ import {
   LeadStatus,
   PriorityLevel,
 } from '@prisma/client';
-import OpenAI from 'openai';
 import { randomUUID } from 'node:crypto';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import {
@@ -49,27 +49,30 @@ const sharedPolicyGuard = new AiPolicyGuardService();
 @Injectable()
 export class AiOrchestratorService {
   private readonly logger = new Logger(AiOrchestratorService.name);
-  private readonly openai: OpenAI | null;
 
   constructor(
     private readonly prisma: PrismaService,
     private readonly config: ConfigService,
     private readonly realtime: RealtimeGateway,
-  ) {
-    const apiKey = this.config.get<string>('OPENAI_API_KEY')?.trim();
-    this.openai = apiKey ? new OpenAI({ apiKey }) : null;
+    @Optional() private readonly policyGuard?: AiPolicyGuardService,
+    @Optional() private readonly gateway?: AiModelGatewayService,
+    @Optional() private readonly memory?: CustomerMemoryService,
+  ) {}
+
+  private get guard(): AiPolicyGuardService {
+    return this.policyGuard || sharedPolicyGuard;
   }
 
   detectLanguage(text: string): LanguageCode {
-    return sharedPolicyGuard.detectLanguage(text);
+    return this.guard.detectLanguage(text);
   }
 
   containsCommercialCommitment(text: string): boolean {
-    return sharedPolicyGuard.containsCommercialCommitment(text);
+    return this.guard.containsCommercialCommitment(text);
   }
 
   redactPiiForCndp(text: string): { sanitized: string; redactions: number } {
-    return sharedPolicyGuard.redactPiiForCndp(text);
+    return this.guard.redactPiiForCndp(text);
   }
 
   private cosineSimilarity(a: number[], b: number[]): number {
@@ -97,19 +100,10 @@ export class AiOrchestratorService {
 
     const terms = query
       .toLowerCase()
-      .split(/\W+/)
+      .split(/[^\p{L}\p{N}]+/u)
       .filter((t) => t.length >= 3);
 
-    let queryEmbedding: number[] | null = null;
-    if (this.openai && query.trim().length > 4) {
-      try {
-        const embModel = this.config.get<string>('OPENAI_EMBEDDING_MODEL') || 'text-embedding-3-small';
-        const resp = await this.openai.embeddings.create({ model: embModel, input: query.slice(0, 1000) });
-        queryEmbedding = resp.data[0]?.embedding || null;
-      } catch (err) {
-        this.logger.warn(`Embedding lookup skipped: ${(err as Error).message}`);
-      }
-    }
+    const queryEmbedding: number[] | null = null;
 
     const scored = docs.map((doc) => {
       const hay = `${doc.title} ${doc.content}`.toLowerCase();
@@ -219,6 +213,27 @@ export class AiOrchestratorService {
         input.text || input.bodyText || input.query || input.subject || input.fullName || 'INNOV MAROC',
       );
 
+      const injectionCheck = this.guard.inspectPromptInjection(queryText);
+      if (injectionCheck.blocked) {
+        const blockedExec = await this.prisma.aiAgentExecution.update({
+          where: { id: execution.id },
+          data: {
+            status: AiExecutionStatus.BLOCKED_POLICY,
+            approvalStatus: ApprovalStatus.REJECTED,
+            injectionFlagged: true,
+            policyVerdict: 'BLOCKED',
+            errorMessage: `Prompt injection blocked (${injectionCheck.matchedPatterns.join(', ')})`,
+            outputStructuredJson: {
+              blocked: true,
+              matchedPatterns: injectionCheck.matchedPatterns,
+            },
+            latencyMs: Date.now() - startMs,
+          },
+          include: { agent: { select: { id: true, slug: true, name: true, autonomyLevel: true } } },
+        });
+        return blockedExec;
+      }
+
       const knowledge = await this.searchKnowledge(queryText, sections);
       toolCalls.push({
         tool: 'search_knowledge',
@@ -233,20 +248,45 @@ export class AiOrchestratorService {
         });
       }
 
+      const memLookup = this.memory
+        ? await this.memory
+            .retrieveForAgent(
+              { readCustomerMemory: true },
+              {
+                customerId: input.customerId ? String(input.customerId) : undefined,
+                identityId: input.identityId ? String(input.identityId) : undefined,
+              },
+              4,
+            )
+            .catch(() => ({ allowed: true, entries: [] as Array<{ memoryType: string; summary: string }> }))
+        : { allowed: true, entries: [] as Array<{ memoryType: string; summary: string }> };
+      const memContext = memLookup.entries || [];
+      if (memContext.length > 0) {
+        toolCalls.push({
+          tool: 'retrieve_customer_memory',
+          summary: `Loaded ${memContext.length} prior customer memory entries`,
+        });
+      }
+
       let outputStructured: Record<string, any> = {};
       let promptTokens = 0;
       let completionTokens = 0;
+      let providerUsed = 'DETERMINISTIC_POLICY_FALLBACK';
+      let modelUsed = agent.modelName || 'deterministic-policy-v2';
+      let estimatedCostUsd = 0;
 
-      if (this.openai) {
-        const privacySetting = await this.prisma.systemSetting.findUnique({
+      const privacySetting = await this.prisma.systemSetting
+        .findUnique({
           where: { key: 'governance_and_privacy' },
-        });
-        const cndpActive =
-          (privacySetting?.valueJson as any)?.cndpLaw0908PiiRedactionForExternalAi !== false;
-        const promptInput = cndpActive
-          ? this.redactPiiForCndp(JSON.stringify(input)).sanitized
-          : JSON.stringify(input);
+        })
+        .catch(() => null);
+      const cndpActive =
+        (privacySetting?.valueJson as any)?.cndpLaw0908PiiRedactionForExternalAi !== false;
+      const promptInput = cndpActive
+        ? this.redactPiiForCndp(JSON.stringify(input)).sanitized
+        : JSON.stringify(input);
 
+      if (this.gateway) {
         const knowledgeContext = knowledge
           .map((k) => `[${k.section}] ${k.title}: ${k.content}`)
           .join('\n');
@@ -256,28 +296,51 @@ export class AiOrchestratorService {
               `- ${p.reference}: ${p.title} (${p.durationDays}j, categorie: ${p.category.name}, tarif inter: ${p.priceInterMad ? `${p.priceInterMad} MAD` : 'Sur devis'})`,
           )
           .join('\n');
+        const memorySection =
+          memContext.length > 0
+            ? `\n\nMEMOIRE CLIENT:\n${memContext.map((m) => `- [${m.memoryType}] ${m.summary}`).join('\n')}`
+            : '';
 
-        const completion = await this.openai.chat.completions.create({
-          model: agent.modelName || 'gpt-4o-mini',
-          temperature: Number(agent.temperature),
-          max_tokens: agent.maxTokens,
-          response_format: { type: 'json_object' },
-          messages: [
-            {
-              role: 'system',
-              content: `${agent.systemPrompt}\n\nCONNAISSANCES VERIFIEES INNOV MAROC:\n${knowledgeContext}\n\nCATALOGUE VERIFIE:\n${catalogueContext || 'Aucun module exact trouve; proposer orientation sur devis.'}\n\nRetourne strictement un objet JSON structure.`,
-            },
-            { role: 'user', content: promptInput },
-          ],
+        const gwRes = await this.gateway.generate({
+          taskTier: agentSlug.includes('lead') ? 'FAST_CLASSIFICATION' : 'BALANCED_EXECUTION',
+          systemPrompt: `${agent.systemPrompt}\nRegle stricte: Tu es un assistant IA officiel d'INNOV MAROC. Ne jamais pretender etre humain.\n\nCONNAISSANCES VERIFIEES INNOV MAROC:\n${knowledgeContext}\n\nCATALOGUE VERIFIE:\n${catalogueContext || 'Aucun module exact trouve; proposer orientation sur devis.'}${memorySection}\n\nRetourne strictement un objet JSON valide.`,
+          userPrompt: promptInput,
+          maxTokens: agent.maxTokens || 1000,
+          temperature: Number(agent.temperature ?? 0.2),
+          agentId: agent.id,
         });
 
-        promptTokens = completion.usage?.prompt_tokens ?? 0;
-        completionTokens = completion.usage?.completion_tokens ?? 0;
-        const rawJson = completion.choices[0]?.message?.content || '{}';
-        outputStructured = {
-          providerMode: 'OPENAI_LIVE',
-          ...JSON.parse(rawJson),
-        };
+        providerUsed = gwRes.providerUsed;
+        modelUsed = gwRes.modelUsed;
+        promptTokens = gwRes.promptTokens;
+        completionTokens = gwRes.completionTokens;
+        estimatedCostUsd = gwRes.estimatedCostUsd;
+
+        if (gwRes.text) {
+          try {
+            const jsonMatch = gwRes.text.match(/\{[\s\S]*\}/);
+            outputStructured = {
+              providerMode: `${gwRes.providerUsed}:${gwRes.modelUsed}`,
+              ...JSON.parse(jsonMatch ? jsonMatch[0] : gwRes.text),
+            };
+          } catch {
+            outputStructured = await this.executeDeterministicDomainLogic(
+              agent.slug,
+              input,
+              catalogueMatch,
+              knowledge,
+              toolCalls,
+            );
+          }
+        } else {
+          outputStructured = await this.executeDeterministicDomainLogic(
+            agent.slug,
+            input,
+            catalogueMatch,
+            knowledge,
+            toolCalls,
+          );
+        }
       } else {
         outputStructured = await this.executeDeterministicDomainLogic(
           agent.slug,
@@ -292,7 +355,9 @@ export class AiOrchestratorService {
         outputStructured.suggestedReply || outputStructured.draftBody || outputStructured.message || '',
       );
       const hasOffer = this.containsCommercialCommitment(draftText);
-      const hasSensitiveEscalation = Boolean(outputStructured.escalateToHuman);
+      const violatesHumanDisclosure = this.guard.violatesHumanDisclosure(draftText);
+      const hasSensitiveEscalation =
+        Boolean(outputStructured.escalateToHuman) || violatesHumanDisclosure;
       const needsApproval = Boolean(
         agent.requiresHumanApproval ||
           hasOffer ||
@@ -300,7 +365,9 @@ export class AiOrchestratorService {
           (agent.autonomyLevel === AiAutonomyLevel.LEVEL_2_SUPERVISED && draftText.length > 0),
       );
       const totalTokens = promptTokens + completionTokens;
-      const estimatedCostUsd = Number(((totalTokens / 1_000_000) * 0.35).toFixed(6));
+      if (estimatedCostUsd === 0 && totalTokens > 0) {
+        estimatedCostUsd = Number(((totalTokens / 1_000_000) * 0.35).toFixed(6));
+      }
       const latencyMs = Date.now() - startMs;
 
       const finalExec = await this.prisma.aiAgentExecution.update({
@@ -309,6 +376,8 @@ export class AiOrchestratorService {
           outputStructuredJson: {
             ...outputStructured,
             autonomyLevel: agent.autonomyLevel,
+            providerUsed,
+            modelUsed,
           },
           toolCallsJson: toolCalls,
           status: needsApproval
@@ -317,6 +386,8 @@ export class AiOrchestratorService {
           approvalStatus: needsApproval
             ? ApprovalStatus.PENDING_APPROVAL
             : ApprovalStatus.NOT_REQUIRED,
+          providerUsed,
+          modelUsed,
           promptTokens,
           completionTokens,
           totalTokens,
@@ -872,9 +943,10 @@ export class AiOrchestratorService {
     });
     const usageMap = new Map(usage.map((u) => [u.agentId, u._sum]));
 
+    const gwHealth = this.gateway?.getProviderHealth();
     return agents.map((a) => ({
       ...a,
-      openAiConfigured: Boolean(this.openai),
+      openAiConfigured: Boolean(gwHealth?.openai?.configured || gwHealth?.gemini?.configured),
       usage: {
         totalTokens: usageMap.get(a.id)?.totalTokens ?? 0,
         estimatedCostUsd: Number(usageMap.get(a.id)?.estimatedCostUsd ?? 0),

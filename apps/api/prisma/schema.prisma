@@ -929,6 +929,9 @@ model Lead {
   @@index([phone])
   @@index([ownerId])
   @@index([sourceId])
+  @@index([stageId])
+  @@index([companyId])
+  @@index([contactId])
   @@index([interestedCategoryId])
   @@index([nextFollowUpAt])
   @@index([createdAt])
@@ -983,6 +986,10 @@ model Opportunity {
   @@index([status, deletedAt])
   @@index([ownerId])
   @@index([customerId])
+  @@index([leadId])
+  @@index([companyId])
+  @@index([stageId])
+  @@index([pipelineId, stageId])
   @@index([nextActionAt])
   @@map("opportunities")
 }
@@ -1634,7 +1641,11 @@ model Registration {
 
   @@unique([sessionId, participantId])
   @@index([sessionId, status])
+  @@index([participantId])
   @@index([customerId])
+  @@index([companyId])
+  @@index([invoiceId])
+  @@index([leadId])
   @@map("registrations")
 }
 
@@ -1763,6 +1774,10 @@ model Quotation {
 
   @@index([customerId, status])
   @@index([status, validUntil])
+  @@index([leadId])
+  @@index([opportunityId])
+  @@index([assignedEmployeeId])
+  @@index([deletedAt])
   @@map("quotations")
 }
 
@@ -1836,6 +1851,9 @@ model Invoice {
 
   @@index([customerId, status])
   @@index([status, dueDate])
+  @@index([quotationId])
+  @@index([assignedEmployeeId])
+  @@index([deletedAt])
   @@map("invoices")
 }
 
@@ -2165,6 +2183,8 @@ model AiAgentExecution {
   @@index([agentId, createdAt])
   @@index([status, approvalStatus])
   @@index([orchestratorTraceId])
+  @@index([triggeredByUserId, createdAt])
+  @@index([createdAt])
   @@map("ai_agent_executions")
 }
 
@@ -3311,7 +3331,7 @@ model OutboxEvent {
   aggregateId    String    @map("aggregate_id")
   eventType      String    @map("event_type")
   idempotencyKey String    @unique @map("idempotency_key")
-  destination    String    @default("N8N_AUTOMATION")
+  destination    String    @default("NATIVE_AUTOMATION")
   payloadJson    Json      @default("{}") @map("payload_json")
   status         String    @default("PENDING")
   retryCount     Int       @default(0) @map("retry_count")
@@ -3323,6 +3343,7 @@ model OutboxEvent {
   updatedAt      DateTime  @updatedAt @map("updated_at")
 
   @@index([status, nextAttemptAt])
+  @@index([destination, status])
   @@index([eventType, createdAt])
   @@map("outbox_events")
 }

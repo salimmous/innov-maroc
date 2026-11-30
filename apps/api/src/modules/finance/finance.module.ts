@@ -243,7 +243,11 @@ export class FinanceController {
     @Body() body: Record<string, any>,
     @CurrentUser() user: AuthenticatedUser,
   ) {
-    return this.financeService.createExpense(body as any, user.id);
+    const canApprove =
+      user.roles.includes('SUPER_ADMIN') ||
+      user.roles.includes('COMPANY_OWNER') ||
+      user.permissions.includes('finance:approve');
+    return this.financeService.createExpense(body as any, user.id, canApprove);
   }
 
   @Patch('expenses/:id/status')

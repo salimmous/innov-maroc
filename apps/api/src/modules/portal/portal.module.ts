@@ -13,9 +13,13 @@ import {
   Patch,
   Post,
   Query,
+  Res,
   UnauthorizedException,
   UseGuards,
 } from '@nestjs/common';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { Response } from 'express';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import {
   AppointmentLifecycleStatus,
@@ -155,6 +159,17 @@ export class PortalService {
     return session;
   }
 
+  private hasPortalScope(session: { scopesJson: unknown }, scope: string): boolean {
+    const scopes = Array.isArray(session.scopesJson) ? session.scopesJson.map(String) : [];
+    return scopes.length === 0 || scopes.includes(scope);
+  }
+
+  private requirePortalScope(session: { scopesJson: unknown }, scope: string): void {
+    if (!this.hasPortalScope(session, scope)) {
+      throw new ForbiddenException(`Portal token is not permitted for scope ${scope}`);
+    }
+  }
+
   async getPortalDashboard(rawToken: string | undefined, ipAddress?: string) {
     const session = await this.authenticatePortalSession(rawToken, ipAddress);
     const customerId = session.customerId;
@@ -268,6 +283,7 @@ export class PortalService {
           select: {
             id: true,
             certificateNumber: true,
+            verificationCode: true,
             status: true,
             issuedAt: true,
             participant: { select: { firstName: true, lastName: true, email: true } },
@@ -377,15 +393,40 @@ export class PortalService {
             csfEligible: session.customer.company.csfEligible,
           }
         : null,
-      quotations,
-      invoices,
-      payments,
-      registrations,
-      certificates,
-      documents,
-      supportTickets: tickets,
-      appointments,
+      quotations: this.hasPortalScope(session, 'QUOTATIONS_READ') ? quotations : [],
+      invoices: this.hasPortalScope(session, 'INVOICES_READ') ? invoices : [],
+      payments: this.hasPortalScope(session, 'PAYMENTS_READ') ? payments : [],
+      registrations: this.hasPortalScope(session, 'REGISTRATIONS_READ') ? registrations : [],
+      certificates: this.hasPortalScope(session, 'CERTIFICATES_READ') ? certificates : [],
+      documents: this.hasPortalScope(session, 'DOCUMENTS_READ') ? documents : [],
+      supportTickets: this.hasPortalScope(session, 'SUPPORT_TICKETS') ? tickets : [],
+      appointments: this.hasPortalScope(session, 'APPOINTMENTS_REQUEST') ? appointments : [],
     };
+  }
+
+  async resolvePortalDocumentDownload(rawToken: string | undefined, documentId: string) {
+    const session = await this.authenticatePortalSession(rawToken);
+    this.requirePortalScope(session, 'DOCUMENTS_READ');
+
+    const doc = await this.prisma.document.findFirst({
+      where: {
+        id: documentId,
+        customerId: session.customerId,
+        deletedAt: null,
+        category: { not: DocumentCategory.INTERNAL },
+      },
+    });
+    if (!doc) {
+      throw new NotFoundException('Document not found or not accessible on this portal');
+    }
+
+    const storageDir = path.resolve(process.env.STORAGE_LOCAL_DIR || './uploads');
+    const fullPath = path.join(storageDir, path.basename(doc.storagePath));
+    if (!fs.existsSync(fullPath)) {
+      throw new NotFoundException('Stored document file missing on disk');
+    }
+
+    return { doc, fullPath };
   }
 
   async updatePermittedCustomerInfo(
@@ -446,6 +487,7 @@ export class PortalService {
     },
   ) {
     const session = await this.authenticatePortalSession(rawToken);
+    this.requirePortalScope(session, 'APPOINTMENTS_REQUEST');
     if (!body.message?.trim()) {
       throw new BadRequestException('Appointment message is required');
     }
@@ -496,6 +538,7 @@ export class PortalService {
     body: { subject: string; description: string; category?: string },
   ) {
     const session = await this.authenticatePortalSession(rawToken);
+    this.requirePortalScope(session, 'SUPPORT_TICKETS');
     const created = await this.supportService.createTicket({
       customerId: session.customerId,
       email: session.email,
@@ -524,6 +567,7 @@ export class PortalService {
     content: string,
   ) {
     const session = await this.authenticatePortalSession(rawToken);
+    this.requirePortalScope(session, 'SUPPORT_TICKETS');
     if (!content?.trim()) {
       throw new BadRequestException('Reply content is required');
     }
@@ -606,10 +650,26 @@ export class PortalController {
   @ApiOperation({ summary: 'Isolated Customer Portal overview (zero internal notes or cross-tenant leakage)' })
   getOverview(
     @Headers('x-portal-token') portalToken: string | undefined,
-    @Query('token') queryToken: string | undefined,
     @Ip() ip: string,
   ) {
-    return this.portalService.getPortalDashboard(portalToken || queryToken, ip);
+    return this.portalService.getPortalDashboard(portalToken, ip);
+  }
+
+  @Public()
+  @Get('documents/:id/download')
+  @ApiOperation({ summary: 'Download a customer-shared portal document scoped by x-portal-token' })
+  async downloadPortalDocument(
+    @Headers('x-portal-token') portalToken: string | undefined,
+    @Param('id') id: string,
+    @Res() res: Response,
+  ) {
+    const { doc, fullPath } = await this.portalService.resolvePortalDocumentDownload(portalToken, id);
+    res.setHeader('Content-Type', doc.mimeType || 'application/octet-stream');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="${path.basename(doc.filename).replace(/["\r\n]/g, '')}"`,
+    );
+    fs.createReadStream(fullPath).pipe(res);
   }
 
   @Public()

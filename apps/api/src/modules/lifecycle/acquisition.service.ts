@@ -117,12 +117,21 @@ export class AcquisitionService implements OnModuleInit {
     }
 
     const captchaHmacSecret = this.config.get<string>('CAPTCHA_CHALLENGE_SECRET');
-    if (captchaHmacSecret && input.captchaSignature) {
+    if (captchaHmacSecret) {
+      if (!input.captchaSignature) {
+        throw new BadRequestException('Missing first-party CAPTCHA challenge signature');
+      }
       const expected = this.crypto.hmacSha256Hex(captchaHmacSecret, token.toUpperCase());
       if (!this.crypto.safeCompare(input.captchaSignature, expected)) {
         throw new BadRequestException('Invalid first-party CAPTCHA challenge signature');
       }
       return { verified: true, mode: 'FIRST_PARTY_HMAC' };
+    }
+
+    if (process.env.NODE_ENV === 'production') {
+      throw new BadRequestException(
+        'Server-side CAPTCHA provider is not configured for production submissions',
+      );
     }
 
     if (token.toUpperCase() === 'INVALID') {
@@ -596,7 +605,7 @@ export class AcquisitionService implements OnModuleInit {
 
     return this.processStoredRdvAcquisitionEvent(
       acqEvent.id,
-      Boolean(input.simulateAiUnavailable),
+      process.env.NODE_ENV !== 'production' && Boolean(input.simulateAiUnavailable),
       ipAddress,
     );
   }
