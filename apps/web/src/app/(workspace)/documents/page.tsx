@@ -13,6 +13,7 @@ import {
   StatusTag,
   formatMad,
 } from '@/components/ui/primitives';
+import { ConfirmDialog } from '@/components/ui/overlays';
 
 type DocsTab = 'documents' | 'contracts';
 
@@ -44,6 +45,9 @@ export default function DocumentsAndContractsEnterprisePage() {
   const [category, setCategory] = useState('TRAINING_PROGRAMME');
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [confirmDeleteDoc, setConfirmDeleteDoc] = useState<{ id: string; title: string } | null>(
+    null,
+  );
 
   const [contractForm, setContractForm] = useState({
     customerId: '',
@@ -330,7 +334,7 @@ export default function DocumentsAndContractsEnterprisePage() {
                       </button>
                       <button
                         type="button"
-                        onClick={() => deleteMutation.mutate(doc.id)}
+                        onClick={() => setConfirmDeleteDoc({ id: doc.id, title: doc.title })}
                         className="rounded-control border border-control bg-surface px-2.5 py-1 text-xs font-medium text-ink hover:bg-elevated"
                       >
                         Archiver
@@ -592,6 +596,21 @@ export default function DocumentsAndContractsEnterprisePage() {
           </button>
         </form>
       </ModalDialog>
+
+      <ConfirmDialog
+        open={Boolean(confirmDeleteDoc)}
+        onClose={() => setConfirmDeleteDoc(null)}
+        title="Archiver ce document ?"
+        description={`Le document "${confirmDeleteDoc?.title || ''}" sera archive et retire des listes actives (journalise dans AuditLog).`}
+        confirmLabel="Archiver definitivement"
+        destructive
+        busy={deleteMutation.isPending}
+        onConfirm={() => {
+          if (!confirmDeleteDoc) return;
+          deleteMutation.mutate(confirmDeleteDoc.id);
+          setConfirmDeleteDoc(null);
+        }}
+      />
     </div>
   );
 }

@@ -99,12 +99,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       scroller.scrollTo({ left: 0, behavior: 'auto' });
     };
 
+    let closeTimer: ReturnType<typeof setTimeout> | undefined;
     const closeDrawer = () => {
       if (!drawer.open) return;
       scroller.scrollTo({ left: scroller.offsetWidth, behavior: 'auto' });
       // Fallback close if IntersectionObserver doesn't run in reduced/jsdom environments
-      setTimeout(() => {
-        if (drawer.open && !mobileMenuOpen) drawer.close();
+      closeTimer = setTimeout(() => {
+        if (drawer.open) drawer.close();
       }, 280);
     };
 
@@ -113,6 +114,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     } else if (drawer.open) {
       closeDrawer();
     }
+    return () => {
+      if (closeTimer) clearTimeout(closeTimer);
+    };
   }, [mobileMenuOpen]);
 
   useEffect(() => {
@@ -179,9 +183,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       apiFetch<any>('/ai/orchestrate', {
         method: 'POST',
         body: JSON.stringify({
-          agentKey: 'reporting-agent',
-          taskType: 'EXECUTIVE_QUERY',
-          inputText: text,
+          task: text,
+          payload: {
+            source: 'executive_drawer',
+            agentKey: 'reporting-agent',
+            taskType: 'EXECUTIVE_QUERY',
+            inputText: text,
+          },
         }),
       }),
     onSuccess: (res) => {
@@ -370,11 +378,43 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           onOpenAiDrawer={() => setAiDrawerOpen(true)}
           unreadNotifs={unreadNotifs}
           user={user}
+          hasPermission={hasPermission}
           onLogout={handleLogout}
         />
 
         <main className="flex-1 px-4 sm:px-6 lg:px-8 py-5 sm:py-6 max-w-[1440px] w-full mx-auto space-y-6">
-          {children}
+          {(() => {
+            const matchedNav = ENTERPRISE_NAV_CATEGORIES.flatMap((c) => c.items).find(
+              (item) => pathname === item.path || pathname.startsWith(`${item.path}/`),
+            );
+            const routeBlocked = Boolean(
+              matchedNav?.permission && !hasPermission(matchedNav.permission),
+            );
+            if (routeBlocked) {
+              const fallbackHref = flatVisibleItems[0]?.href || '/tasks';
+              return (
+                <section
+                  role="alert"
+                  className="rounded-panel border border-edge bg-surface p-8 max-w-lg mx-auto text-center space-y-3 my-8"
+                >
+                  <h1 className="text-base font-semibold text-ink">
+                    Acces restreint par gouvernance RBAC
+                  </h1>
+                  <p className="text-xs text-muted leading-relaxed">
+                    Votre profil ({user.roles.join(', ')}) ne dispose pas de la permission requise (
+                    <code className="font-mono">{matchedNav?.permission}</code>) pour consulter ce module.
+                  </p>
+                  <Link
+                    href={fallbackHref}
+                    className="inline-flex items-center justify-center rounded-control bg-brand hover:bg-brand-hover px-4 py-2 text-xs font-medium text-white"
+                  >
+                    Revenir a mon espace autorise
+                  </Link>
+                </section>
+              );
+            }
+            return children;
+          })()}
         </main>
       </div>
 

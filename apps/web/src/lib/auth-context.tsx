@@ -23,7 +23,11 @@ export interface UserSession {
 interface AuthContextValue {
   user: UserSession | null;
   loading: boolean;
-  login: (email: string, password: string, totpCode?: string) => Promise<{ mfaRequired: boolean }>;
+  login: (
+    email: string,
+    password: string,
+    totpCode?: string,
+  ) => Promise<{ mfaRequired: boolean; user?: UserSession | null }>;
   logout: () => Promise<void>;
   refreshProfile: () => Promise<void>;
   hasPermission: (perm: string) => boolean;
@@ -90,8 +94,9 @@ export function AppProviders({ children }: { children: React.ReactNode }) {
     if (res.data.accessToken && res.data.refreshToken && res.data.user) {
       storeSessionTokens(res.data.accessToken, res.data.refreshToken);
       setUser(res.data.user);
+      return { mfaRequired: false, user: res.data.user };
     }
-    return { mfaRequired: false };
+    return { mfaRequired: false, user: null };
   };
 
   const logout = async () => {

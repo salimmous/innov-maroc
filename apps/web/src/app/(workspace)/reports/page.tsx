@@ -46,6 +46,10 @@ export default function ReportsEnterprisePage() {
   const data = analyticsQuery.data?.data;
   const dash = dashboardQuery.data?.data;
 
+  const exportQuerySuffix = `${range.from ? `&from=${encodeURIComponent(range.from)}` : ''}${
+    range.to ? `&to=${encodeURIComponent(range.to)}` : ''
+  }`;
+
   const exportRows = [
     {
       domain: 'commercial',
@@ -193,8 +197,9 @@ export default function ReportsEnterprisePage() {
                             {d.department || d.name}
                           </span>
                           <span className="text-muted tabular-nums">
-                            {d.membersCount ?? d.employees ?? 0} collab. |{' '}
-                            {d.completedTasks ?? 0} taches validees
+                            {d.primaryMetric
+                              ? `${d.primaryMetric}${d.secondaryMetric ? ` | ${d.secondaryMetric}` : ''}`
+                              : `${d.membersCount ?? d.employees ?? 0} collab. | ${d.completedTasks ?? 0} taches validees`}
                           </span>
                         </div>
                       ))}
@@ -211,14 +216,19 @@ export default function ReportsEnterprisePage() {
                     Exports Officiels Multi-Formats (CSV, Excel, PDF)
                   </h2>
                   <p className="text-xs text-muted">
-                    Telechargement authentifie direct depuis la base PostgreSQL de production.
+                    Telechargement authentifie direct depuis la base PostgreSQL de production
+                    {range.from || range.to
+                      ? ` (periode filtre: ${range.from || '...'} au ${range.to || '...'})`
+                      : ''}.
                   </p>
                 </div>
                 <ResponsiveTable
                   caption="Exports officiels par domaine"
                   headers={['Domaine', 'Contenu de l extraction', 'Formats']}
                 >
-                  {exportRows.map((row) => (
+                  {exportRows
+                    .filter((row) => domain === 'overview' || row.domain === domain)
+                    .map((row) => (
                     <tr key={row.domain}>
                       <td data-label="Domaine" className="font-medium text-ink">
                         {row.label}
@@ -232,7 +242,7 @@ export default function ReportsEnterprisePage() {
                             type="button"
                             onClick={() =>
                               downloadAuthenticatedBlob(
-                                `/reports/export?domain=${row.domain}&format=csv`,
+                                `/reports/export?domain=${row.domain}&format=csv${exportQuerySuffix}`,
                                 `innov-maroc-${row.domain}.csv`,
                               )
                             }
@@ -245,7 +255,7 @@ export default function ReportsEnterprisePage() {
                             type="button"
                             onClick={() =>
                               downloadAuthenticatedBlob(
-                                `/reports/export?domain=${row.domain}&format=xlsx`,
+                                `/reports/export?domain=${row.domain}&format=xlsx${exportQuerySuffix}`,
                                 `innov-maroc-${row.domain}.xls`,
                               )
                             }
@@ -258,7 +268,7 @@ export default function ReportsEnterprisePage() {
                             type="button"
                             onClick={() =>
                               downloadAuthenticatedBlob(
-                                `/reports/export?domain=${row.domain}&format=pdf`,
+                                `/reports/export?domain=${row.domain}&format=pdf${exportQuerySuffix}`,
                                 `innov-maroc-${row.domain}.pdf`,
                               )
                             }

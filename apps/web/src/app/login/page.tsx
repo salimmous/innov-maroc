@@ -4,13 +4,22 @@ import React, { useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { Eye, EyeOff, Lock, ShieldCheck } from 'lucide-react';
 import { useAuth } from '@/lib/auth-context';
-import { StatusBadge } from '@/components/ui';
+
+const LANDING_ROUTE_PRIORITY: Array<{ perm: string; href: string }> = [
+  { perm: 'dashboard:read', href: '/overview' },
+  { perm: 'crm:read', href: '/crm?tab=customers' },
+  { perm: 'finance:read', href: '/sales' },
+  { perm: 'training:read', href: '/training' },
+  { perm: 'communications:read', href: '/communications' },
+  { perm: 'tasks:read', href: '/tasks' },
+  { perm: 'support:read', href: '/support?tab=tickets' },
+];
 
 export default function LoginPage() {
   const { login } = useAuth();
   const router = useRouter();
 
-  const [email, setEmail] = useState('admin@innov-maroc.com');
+  const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [mfaStep, setMfaStep] = useState(false);
@@ -27,7 +36,16 @@ export default function LoginPage() {
       if (res.mfaRequired) {
         setMfaStep(true);
       } else {
-        router.push('/overview');
+        const loggedUser = res.user;
+        const isSuper =
+          loggedUser?.roles.includes('SUPER_ADMIN') ||
+          loggedUser?.roles.includes('COMPANY_OWNER');
+        const firstPermitted =
+          isSuper || !loggedUser
+            ? '/overview'
+            : LANDING_ROUTE_PRIORITY.find((r) => loggedUser.permissions.includes(r.perm))?.href ||
+              '/tasks';
+        router.push(firstPermitted);
       }
     } catch (err) {
       setError((err as Error).message);
@@ -105,9 +123,11 @@ export default function LoginPage() {
           {error && (
             <div
               role="alert"
-              className="rounded-control border border-status-err-edge bg-status-err-bg px-3.5 py-2.5 flex items-center gap-2"
+              className="rounded-control border border-status-err-edge bg-status-err-bg px-3.5 py-2.5"
             >
-              <StatusBadge tone="danger" label={error} />
+              <p className="text-xs font-medium text-status-err break-words leading-snug">
+                {error}
+              </p>
             </div>
           )}
 

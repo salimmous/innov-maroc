@@ -594,7 +594,7 @@ export default function CustomerUnified360Page() {
                                     {q.reference}
                                   </td>
                                   <td data-label="Montant TTC" className="tabular-nums">
-                                    {formatMad(q.totalMad)}
+                                    {formatMad(q.totalTtc ?? q.totalMad)}
                                   </td>
                                   <td data-label="Statut">
                                     <StatusBadge tone="info" label={q.status} />
@@ -608,7 +608,7 @@ export default function CustomerUnified360Page() {
                                     {inv.reference}
                                   </td>
                                   <td data-label="Montant TTC" className="tabular-nums">
-                                    {formatMad(inv.totalMad)}
+                                    {formatMad(inv.totalTtc ?? inv.totalMad)}
                                   </td>
                                   <td data-label="Statut">
                                     <StatusBadge
@@ -648,7 +648,9 @@ export default function CustomerUnified360Page() {
                                   {r.session?.programme?.title || 'Session formation'}
                                 </td>
                                 <td data-label="Participant">
-                                  {r.participantName || r.contact?.fullName || '-'}
+                                  {r.participant
+                                    ? `${r.participant.firstName || ''} ${r.participant.lastName || ''}`.trim()
+                                    : r.participantName || r.contact?.fullName || '-'}
                                 </td>
                                 <td data-label="Statut">
                                   <StatusBadge tone="brand" label={r.status} />
@@ -710,7 +712,7 @@ export default function CustomerUnified360Page() {
                                     {ct.reference} - {ct.title}
                                   </p>
                                   <p className="text-xs text-muted tabular-nums">
-                                    {formatMad(ct.valueMad)}
+                                    {formatMad(ct.totalTtcMad ?? ct.valueHtMad ?? ct.valueMad)}
                                   </p>
                                 </div>
                                 <StatusBadge tone="brand" label={ct.status} />
@@ -744,17 +746,21 @@ export default function CustomerUnified360Page() {
                     </button>
                   </div>
                   <p className="text-xs text-ink leading-relaxed">
-                    {c.aiSummary ||
+                    {c.aiIntelligence?.executiveSummary ||
+                      c.aiExecutiveSummary ||
+                      c.aiSummary ||
                       c.aiProfile?.summary ||
                       'Lancez une synthese IA pour analyser les echanges, opportunites et signaux de retention de ce compte.'}
                   </p>
-                  {c.aiRecommendedAction && (
+                  {(c.aiIntelligence?.recommendedNextAction || c.aiRecommendedAction) && (
                     <div className="rounded-control border border-blue-200 bg-brand-subtle/60 p-2.5 space-y-1">
                       <p className="text-[11px] font-semibold text-brand-subtle-ink inline-flex items-center gap-1">
                         <Sparkles className="h-3 w-3" aria-hidden="true" />
                         Prochaine action recommandee
                       </p>
-                      <p className="text-xs text-ink">{c.aiRecommendedAction}</p>
+                      <p className="text-xs text-ink">
+                        {c.aiIntelligence?.recommendedNextAction || c.aiRecommendedAction}
+                      </p>
                     </div>
                   )}
                 </section>
@@ -829,8 +835,8 @@ export default function CustomerUnified360Page() {
                             <span>{a.title || a.subject || 'Rendez-vous'}</span>
                           </p>
                           <p className="text-[11px] text-muted tabular-nums">
-                            {a.scheduledAt
-                              ? new Date(a.scheduledAt).toLocaleString('fr-MA')
+                            {a.scheduledStartAt || a.scheduledAt
+                              ? new Date(a.scheduledStartAt || a.scheduledAt).toLocaleString('fr-MA')
                               : a.status}
                           </p>
                         </li>

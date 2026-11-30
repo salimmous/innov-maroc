@@ -211,6 +211,50 @@ export default function CommunicationsWorkspacePage() {
       setFeedback('Conversation WhatsApp mise a jour.');
       queryClient.invalidateQueries({ queryKey: ['unified-inbox'] });
     },
+    onError: (err: Error) => setFeedback(`Erreur WhatsApp: ${err.message}`),
+  });
+
+  const sendReplyMutation = useMutation({
+    mutationFn: async ({
+      conversation,
+      content,
+    }: {
+      conversation: UnifiedConversation;
+      content: string;
+    }) => {
+      if (conversation.channel === 'WHATSAPP') {
+        return apiFetch(`/communications/whatsapp/conversations/${conversation.id}/send`, {
+          method: 'POST',
+          body: JSON.stringify({ content }),
+        });
+      }
+      const raw = conversation.raw || {};
+      const lastInbound = (raw.messages || []).find((m: any) => m.direction === 'INBOUND') || (raw.messages || [])[0];
+      const toEmail = raw.contact?.email || lastInbound?.fromEmail;
+      if (!toEmail) {
+        throw new Error('Adresse email destinataire introuvable sur ce fil Outlook.');
+      }
+      return apiFetch('/communications/outlook/compose', {
+        method: 'POST',
+        body: JSON.stringify({
+          emailAccountId: raw.emailAccountId,
+          threadId: conversation.id,
+          toEmail,
+          subject: `Re: ${conversation.subject || 'INNOV MAROC'}`,
+          bodyText: content,
+        }),
+      });
+    },
+    onSuccess: (res: any) => {
+      setReplyText('');
+      setFeedback(
+        res?.data?.dispatchNote || 'Reponse enregistree et transmise au canal selectionne.',
+      );
+      queryClient.invalidateQueries({ queryKey: ['unified-inbox'] });
+    },
+    onError: (err: Error) => {
+      setFeedback(`Echec envoi: ${err.message}`);
+    },
   });
 
   const logCallMutation = useMutation({
@@ -260,7 +304,7 @@ export default function CommunicationsWorkspacePage() {
         unread: !t.isAnswered,
         waiting: !t.isAnswered,
         archived: t.folder === 'ARCHIVED',
-        assignedUserId: t.assignedToId || t.lead?.ownerId,
+        assignedUserId: t.assignedEmployeeId || t.assignedToId || t.lead?.ownerId,
         assigneeName: t.assignedTo
           ? `${t.assignedTo.firstName} ${t.assignedTo.lastName}`
           : null,
@@ -845,22 +889,18 @@ export default function CommunicationsWorkspacePage() {
                       />
                       <button
                         type="button"
-                        disabled={!replyText.trim()}
+                        disabled={!replyText.trim() || sendReplyMutation.isPending}
                         onClick={() => {
-                          if (activeConversation.channel === 'WHATSAPP') {
-                            updateWaStateMutation.mutate({
-                              id: activeConversation.id,
-                              state: 'IN_PROGRESS',
-                              humanTakeover: true,
-                            });
-                          }
-                          setFeedback('Reponse preparee et prise en charge humaine activee.');
-                          setReplyText('');
+                          if (!activeConversation || !replyText.trim()) return;
+                          sendReplyMutation.mutate({
+                            conversation: activeConversation,
+                            content: replyText.trim(),
+                          });
                         }}
                         className="inline-flex items-center gap-1.5 rounded-control bg-brand hover:bg-brand-hover px-3.5 py-2 text-xs font-medium text-white disabled:opacity-45"
                       >
                         <Send className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>Envoyer</span>
+                        <span>{sendReplyMutation.isPending ? 'Envoi...' : 'Envoyer'}</span>
                       </button>
                     </div>
                   </div>

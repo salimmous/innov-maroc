@@ -114,7 +114,7 @@ export function CommandPalette({
           apiFetch<any[]>(`/finance/invoices?search=${q}&page=1&pageSize=4`),
           apiFetch<any[]>(`/training/programmes?search=${q}&page=1&pageSize=4`),
           apiFetch<any[]>(`/tasks?search=${q}`),
-          apiFetch<any[]>(`/documents`),
+          apiFetch<any[]>(`/documents?search=${q}`),
         ]);
 
       const extract = (res: PromiseSettledResult<any>) =>
@@ -136,7 +136,7 @@ export function CommandPalette({
           .slice(0, 4),
         documents: extract(documents)
           .filter((d: any) =>
-            `${d.title || ''} ${d.fileName || ''}`.toLowerCase().includes(lower),
+            `${d.title || ''} ${d.filename || d.fileName || ''}`.toLowerCase().includes(lower),
           )
           .slice(0, 4),
       };
@@ -152,8 +152,8 @@ export function CommandPalette({
       d.customers.forEach((c: any) =>
         list.push({
           id: `cust-${c.id}`,
-          label: c.name || c.company?.name || c.customerCode,
-          subtitle: `${c.customerCode || ''} ${c.email || c.company?.city || ''}`.trim(),
+          label: c.displayName || c.name || c.company?.name || c.customerCode,
+          subtitle: `${c.customerCode || ''} ${c.billingEmail || c.email || c.company?.city || ''}`.trim(),
           group: 'Clients',
           href: `/crm/customers/${c.id}`,
           icon: <User className="h-4 w-4 text-brand" aria-hidden="true" />,
@@ -183,7 +183,7 @@ export function CommandPalette({
         list.push({
           id: `inv-${inv.id}`,
           label: inv.reference || inv.invoiceNumber || 'Facture',
-          subtitle: `${inv.status || ''} - ${inv.totalMad ?? 0} MAD`,
+          subtitle: `${inv.status || ''} - ${inv.totalTtc ?? inv.totalMad ?? 0} MAD`,
           group: 'Factures',
           href: '/sales?tab=invoices',
           icon: <FileText className="h-4 w-4 text-status-ok" aria-hidden="true" />,
@@ -193,7 +193,7 @@ export function CommandPalette({
         list.push({
           id: `prog-${p.id}`,
           label: p.title,
-          subtitle: p.code || p.category?.name || 'Programme Formation',
+          subtitle: p.reference || p.code || p.category?.name || 'Programme Formation',
           group: 'Formations',
           href: '/training?tab=catalogue',
           icon: <GraduationCap className="h-4 w-4 text-status-info" aria-hidden="true" />,
@@ -212,7 +212,7 @@ export function CommandPalette({
       d.documents.forEach((doc: any) =>
         list.push({
           id: `doc-${doc.id}`,
-          label: doc.title || doc.fileName,
+          label: doc.title || doc.filename || doc.fileName,
           subtitle: doc.category || 'Document',
           group: 'Documents',
           href: '/documents',

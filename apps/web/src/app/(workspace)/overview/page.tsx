@@ -249,7 +249,8 @@ export default function CeoCommandCenterPage() {
 
   const activeOppsCount =
     (data?.performance?.salesPipeline?.stages || []).reduce(
-      (sum: number, s: any) => sum + Number(s.count || 0),
+      (sum: number, s: any) =>
+        sum + Number(s._count?.opportunities ?? s._count?.leads ?? s.count ?? 0),
       0,
     ) ||
     data?.performance?.salesPipeline?.likelyOpportunities?.length ||
@@ -357,27 +358,31 @@ export default function CeoCommandCenterPage() {
                 icon={<Briefcase className="h-3.5 w-3.5" />}
                 href="/crm?tab=opportunities"
               />
-              <KPIWidget
-                label="Revenue (Mensuel)"
-                value={formatMad(data.overview?.monthlyRevenueMad ?? 0)}
-                subtext={`Cumul: ${formatMad(data.overview?.totalRevenueMad ?? 0)}`}
-                tone="success"
-                icon={<TrendingUp className="h-3.5 w-3.5" />}
-                href="/sales?tab=overview"
-              />
-              <KPIWidget
-                label="Outstanding Payments"
-                value={formatMad(data.overview?.outstandingPaymentsMad ?? 0)}
-                comparison={
-                  (data.finance?.overdueInvoicesCount ?? 0) > 0
-                    ? `${data.finance.overdueInvoicesCount} retard`
-                    : 'A jour'
-                }
-                trend={(data.finance?.overdueInvoicesCount ?? 0) > 0 ? 'down' : 'flat'}
-                subtext="Solde factures ouvertes"
-                icon={<CreditCard className="h-3.5 w-3.5" />}
-                href="/sales?tab=invoices"
-              />
+              {data.finance !== null && (
+                <>
+                  <KPIWidget
+                    label="Revenue (Mensuel)"
+                    value={formatMad(data.overview?.monthlyRevenueMad ?? 0)}
+                    subtext={`Cumul: ${formatMad(data.overview?.totalRevenueMad ?? 0)}`}
+                    tone="success"
+                    icon={<TrendingUp className="h-3.5 w-3.5" />}
+                    href="/sales?tab=overview"
+                  />
+                  <KPIWidget
+                    label="Outstanding Payments"
+                    value={formatMad(data.overview?.outstandingPaymentsMad ?? 0)}
+                    comparison={
+                      (data.finance?.overdueInvoicesCount ?? 0) > 0
+                        ? `${data.finance.overdueInvoicesCount} retard`
+                        : 'A jour'
+                    }
+                    trend={(data.finance?.overdueInvoicesCount ?? 0) > 0 ? 'down' : 'flat'}
+                    subtext="Solde factures ouvertes"
+                    icon={<CreditCard className="h-3.5 w-3.5" />}
+                    href="/sales?tab=invoices"
+                  />
+                </>
+              )}
               <KPIWidget
                 label="Training Sessions"
                 value={data.kpis?.upcomingTrainingSessions ?? 0}
@@ -548,11 +553,14 @@ export default function CeoCommandCenterPage() {
                                     {st.stageName || st.name}
                                   </p>
                                   <p className="text-[11px] text-muted tabular-nums">
-                                    {st.count} opportunite(s)
+                                    {st._count?.opportunities ?? st.count ?? 0} opportunite(s) |{' '}
+                                    {st._count?.leads ?? 0} lead(s)
                                   </p>
                                 </div>
                                 <span className="font-semibold text-ink tabular-nums shrink-0">
-                                  {formatMad(st.totalAmountMad ?? st.valueMad ?? 0)}
+                                  {st.totalAmountMad ?? st.valueMad != null
+                                    ? formatMad(st.totalAmountMad ?? st.valueMad)
+                                    : `${st.probability ?? 0}%`}
                                 </span>
                               </div>
                             ))}
@@ -972,7 +980,7 @@ export default function CeoCommandCenterPage() {
                                 <div className="flex items-center justify-between gap-2">
                                   <StatusBadge
                                     tone="info"
-                                    label={ev.type || 'Session'}
+                                    label={ev.labelType || ev.eventType || ev.type || 'Session'}
                                     dot={false}
                                   />
                                   <span className="text-[11px] text-muted tabular-nums">
@@ -1005,9 +1013,14 @@ export default function CeoCommandCenterPage() {
                         description: act.details || act.description,
                         category: act.type,
                         tone: 'neutral' as const,
-                        actor: act.employeeName || act.actorName,
-                        timestamp: act.createdAt
-                          ? new Date(act.createdAt).toLocaleString('fr-MA', {
+                        actor:
+                          act.employeeName ||
+                          act.actorName ||
+                          (act.actorUser
+                            ? `${act.actorUser.firstName || ''} ${act.actorUser.lastName || ''}`.trim()
+                            : undefined),
+                        timestamp: act.occurredAt || act.createdAt
+                          ? new Date(act.occurredAt || act.createdAt).toLocaleString('fr-MA', {
                               day: '2-digit',
                               month: 'short',
                               hour: '2-digit',
@@ -1083,7 +1096,7 @@ export default function CeoCommandCenterPage() {
                                       {emp.name}
                                     </p>
                                     <p className="text-[11px] text-muted truncate">
-                                      {emp.department || emp.role || 'Collaborateur'}
+                                      {emp.department || emp.jobPosition || emp.roleCode || emp.role || 'Collaborateur'}
                                     </p>
                                   </div>
                                 </div>
@@ -1092,7 +1105,7 @@ export default function CeoCommandCenterPage() {
                                     {emp.openTasks ?? emp.activeTasks ?? 0} tache(s)
                                   </p>
                                   <p className="text-muted">
-                                    {emp.leadsHandled ?? emp.leadsCount ?? 0} lead(s)
+                                    {emp.assignedLeads ?? emp.leadsHandled ?? emp.leadsCount ?? 0} lead(s)
                                   </p>
                                 </div>
                               </div>

@@ -662,7 +662,12 @@ export default function SalesFinanceWorkspacePage() {
             type="button"
             onClick={() =>
               handlePdfDownload(
-                '/reports/export?domain=finance&format=csv',
+                `/reports/export${buildQueryString({
+                  domain: 'finance',
+                  format: 'csv',
+                  from: dateFrom || undefined,
+                  to: dateTo || undefined,
+                })}`,
                 'grand-livre-finance-innov-maroc.csv',
               )
             }
@@ -674,8 +679,13 @@ export default function SalesFinanceWorkspacePage() {
             type="button"
             onClick={() =>
               handlePdfDownload(
-                '/reports/export?domain=finance&format=xlsx',
-                'grand-livre-finance-innov-maroc.xlsx',
+                `/reports/export${buildQueryString({
+                  domain: 'finance',
+                  format: 'xlsx',
+                  from: dateFrom || undefined,
+                  to: dateTo || undefined,
+                })}`,
+                'grand-livre-finance-innov-maroc.xls',
               )
             }
             className="rounded-control border border-control bg-canvas px-2.5 py-1 text-xs font-medium text-ink hover:bg-elevated"
@@ -686,7 +696,12 @@ export default function SalesFinanceWorkspacePage() {
             type="button"
             onClick={() =>
               handlePdfDownload(
-                '/reports/export?domain=finance&format=pdf',
+                `/reports/export${buildQueryString({
+                  domain: 'finance',
+                  format: 'pdf',
+                  from: dateFrom || undefined,
+                  to: dateTo || undefined,
+                })}`,
                 'rapport-financier-innov-maroc.pdf',
               )
             }

@@ -49,6 +49,42 @@ export interface ApiResponse<T = any> {
   error?: { code: string; message: string; details?: any };
 }
 
+let activeRefreshPromise: Promise<boolean> | null = null;
+
+async function refreshSessionOnce(): Promise<boolean> {
+  if (activeRefreshPromise) return activeRefreshPromise;
+  const refreshToken = getStoredRefreshToken();
+  if (!refreshToken) return false;
+
+  activeRefreshPromise = (async () => {
+    try {
+      const refreshRes = await fetch(`${API_BASE_URL}/auth/refresh`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ refreshToken }),
+      });
+      if (refreshRes.ok) {
+        const refreshBody = await refreshRes.json().catch(() => null);
+        if (refreshBody?.data?.accessToken && refreshBody?.data?.refreshToken) {
+          storeSessionTokens(
+            refreshBody.data.accessToken,
+            refreshBody.data.refreshToken,
+          );
+          return true;
+        }
+      }
+      clearSessionTokens();
+      return false;
+    } catch {
+      return false;
+    } finally {
+      activeRefreshPromise = null;
+    }
+  })();
+
+  return activeRefreshPromise;
+}
+
 export async function apiFetch<T = any>(
   path: string,
   options: RequestInit = {},
@@ -70,24 +106,9 @@ export async function apiFetch<T = any>(
   });
 
   if (res.status === 401 && retry) {
-    const refreshToken = getStoredRefreshToken();
-    if (refreshToken) {
-      const refreshRes = await fetch(`${API_BASE_URL}/auth/refresh`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ refreshToken }),
-      });
-      if (refreshRes.ok) {
-        const refreshBody = await refreshRes.json();
-        if (refreshBody?.data?.accessToken && refreshBody?.data?.refreshToken) {
-          storeSessionTokens(
-            refreshBody.data.accessToken,
-            refreshBody.data.refreshToken,
-          );
-          return apiFetch<T>(path, options, false);
-        }
-      }
-      clearSessionTokens();
+    const refreshed = await refreshSessionOnce();
+    if (refreshed) {
+      return apiFetch<T>(path, options, false);
     }
   }
 
@@ -98,11 +119,21 @@ export async function apiFetch<T = any>(
   return json;
 }
 
-export async function downloadAuthenticatedBlob(path: string, filename: string): Promise<void> {
+export async function downloadAuthenticatedBlob(
+  path: string,
+  filename: string,
+  retry = true,
+): Promise<void> {
   const token = getStoredAccessToken();
   const res = await fetch(`${API_BASE_URL}${path}`, {
     headers: token ? { Authorization: `Bearer ${token}` } : {},
   });
+  if (res.status === 401 && retry) {
+    const refreshed = await refreshSessionOnce();
+    if (refreshed) {
+      return downloadAuthenticatedBlob(path, filename, false);
+    }
+  }
   if (!res.ok) {
     throw new Error(`Export failed with HTTP ${res.status}`);
   }

@@ -13,6 +13,7 @@ import {
   PageHeader,
   StatusTag,
 } from '@/components/ui/primitives';
+import { ConfirmDialog } from '@/components/ui/overlays';
 
 type SettingsTab = 'integrations' | 'security' | 'privacy' | 'backups' | 'audit';
 
@@ -50,9 +51,17 @@ export default function SettingsAdministrationPage() {
     null,
   );
   const [mfaCode, setMfaCode] = useState('');
+  const [disableMfaCode, setDisableMfaCode] = useState('');
+  const [pwForm, setPwForm] = useState({ currentPassword: '', newPassword: '' });
   const [feedback, setFeedback] = useState<string | null>(null);
-  const [privacyEmail, setPrivacyEmail] = useState('');
+  const [exportEmail, setExportEmail] = useState('');
+  const [erasureEmail, setErasureEmail] = useState('');
   const [erasureReason, setErasureReason] = useState('Demande officielle Loi 09-08 CNDP');
+  const [confirmErasure, setConfirmErasure] = useState<{
+    id: string;
+    reference: string;
+    email: string;
+  } | null>(null);
 
   const integrationsQuery = useQuery({
     queryKey: ['settings-integrations'],
@@ -69,7 +78,7 @@ export default function SettingsAdministrationPage() {
     mutationFn: () => apiFetch<any>('/integrations/outbox/dispatch', { method: 'POST' }),
     onSuccess: (res) => {
       setFeedback(
-        `Outbox dispatch execute : ${res.data.delivered} delivres, ${res.data.retrying} en reessai, ${res.data.deferredUnconfigured} en attente de configuration n8n.`,
+        `Outbox dispatch execute : ${res.data.delivered} delivres, ${res.data.retrying} en reessai, ${res.data.deferredUnconfigured} en attente de configuration webhook.`,
       );
       queryClient.invalidateQueries({ queryKey: ['settings-outbox'] });
     },
@@ -111,13 +120,30 @@ export default function SettingsAdministrationPage() {
 
   const exportPrivacyMutation = useMutation({
     mutationFn: () =>
-      apiFetch('/settings/privacy/export', {
+      apiFetch<any>('/settings/privacy/export', {
         method: 'POST',
-        body: JSON.stringify({ email: privacyEmail, regulation: 'MOROCCO_LAW_09_08' }),
+        body: JSON.stringify({ email: exportEmail, regulation: 'MOROCCO_LAW_09_08' }),
       }),
     onSuccess: (res) => {
+      const ref = res.data?.request?.reference || 'portability';
+      try {
+        const blob = new Blob([JSON.stringify(res.data, null, 2)], {
+          type: 'application/json',
+        });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = `innov-maroc-loi0908-${ref}.json`;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        URL.revokeObjectURL(url);
+      } catch {
+        // Ignore blob download restrictions in headless environments
+      }
+      setExportEmail('');
       setFeedback(
-        `Archive de portabilite Loi 09-08 generee (${res.data.request.reference}) et tracee dans AuditLog.`,
+        `Archive de portabilite Loi 09-08 generee et telechargee (${ref}) et tracee dans AuditLog.`,
       );
       queryClient.invalidateQueries({ queryKey: ['settings-privacy-requests'] });
     },
@@ -129,12 +155,13 @@ export default function SettingsAdministrationPage() {
       apiFetch('/settings/privacy/erasure-requests', {
         method: 'POST',
         body: JSON.stringify({
-          email: privacyEmail,
+          email: erasureEmail,
           reason: erasureReason,
           regulation: 'MOROCCO_LAW_09_08',
         }),
       }),
     onSuccess: (res) => {
+      setErasureEmail('');
       setFeedback(`Demande d effacement ${res.data.reference} ouverte en attente de validation.`);
       queryClient.invalidateQueries({ queryKey: ['settings-privacy-requests'] });
     },
@@ -206,6 +233,33 @@ export default function SettingsAdministrationPage() {
       setMfaCode('');
       setFeedback('Authentification MFA TOTP activee sur votre compte.');
       await refreshProfile();
+    },
+    onError: (err) => setFeedback((err as Error).message),
+  });
+
+  const disableMfaMutation = useMutation({
+    mutationFn: () =>
+      apiFetch('/auth/mfa/disable', {
+        method: 'POST',
+        body: JSON.stringify({ code: disableMfaCode }),
+      }),
+    onSuccess: async () => {
+      setDisableMfaCode('');
+      setFeedback('Authentification MFA TOTP desactivee sur votre compte.');
+      await refreshProfile();
+    },
+    onError: (err) => setFeedback((err as Error).message),
+  });
+
+  const changePasswordMutation = useMutation({
+    mutationFn: () =>
+      apiFetch('/auth/password/change', {
+        method: 'POST',
+        body: JSON.stringify(pwForm),
+      }),
+    onSuccess: () => {
+      setPwForm({ currentPassword: '', newPassword: '' });
+      setFeedback('Mot de passe modifie et sessions precedentes revoquees.');
     },
     onError: (err) => setFeedback((err as Error).message),
   });
@@ -357,12 +411,12 @@ export default function SettingsAdministrationPage() {
             ]}
           />
 
-          {/* Transactional Outbox & n8n Event Dispatcher Monitor */}
+          {/* Transactional Outbox & Native Event Dispatcher Monitor */}
           <section className="mt-5 rounded-panel border border-edge bg-surface p-5 space-y-3.5">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-edge pb-3">
               <div>
                 <h2 className="text-[15px] font-semibold text-ink">
-                  Transactional Outbox & n8n Event Dispatcher
+                  Transactional Outbox & Native Event Dispatcher
                 </h2>
                 <p className="text-xs text-muted">
                   Livraison fiable avec cle d idempotence, signature HMAC-SHA256, backoff exponentiel et file Dead-Letter (PostgreSQL reste la source de verite CRM).
@@ -528,6 +582,80 @@ export default function SettingsAdministrationPage() {
                 </button>
               </form>
             )}
+            {user?.mfaEnabled && (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  disableMfaMutation.mutate();
+                }}
+                className="space-y-3 border-t border-edge pt-3"
+              >
+                <div className="flex flex-col gap-1">
+                  <label htmlFor="mfa-disable" className="text-xs font-medium text-ink">
+                    Desactiver MFA (code TOTP a 6 chiffres requis)
+                  </label>
+                  <input
+                    id="mfa-disable"
+                    type="text"
+                    inputMode="numeric"
+                    pattern="\d{6}"
+                    required
+                    value={disableMfaCode}
+                    onChange={(e) => setDisableMfaCode(e.target.value)}
+                    placeholder="000000"
+                    className="rounded-control border border-control bg-surface px-3 py-2 font-mono text-sm text-ink"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={disableMfaMutation.isPending}
+                  className="rounded-control border border-control bg-surface px-4 py-2 text-xs font-semibold text-status-err hover:bg-canvas"
+                >
+                  Desactiver Double Authentification
+                </button>
+              </form>
+            )}
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                changePasswordMutation.mutate();
+              }}
+              className="space-y-2.5 border-t border-edge pt-4 mt-4"
+            >
+              <h3 className="text-xs font-semibold text-ink">Changer le mot de passe</h3>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <input
+                  type="password"
+                  required
+                  minLength={8}
+                  aria-label="Mot de passe actuel"
+                  placeholder="Mot de passe actuel"
+                  value={pwForm.currentPassword}
+                  onChange={(e) =>
+                    setPwForm({ ...pwForm, currentPassword: e.target.value })
+                  }
+                  className="rounded-control border border-control bg-surface px-3 py-1.5 text-xs text-ink"
+                />
+                <input
+                  type="password"
+                  required
+                  minLength={10}
+                  aria-label="Nouveau mot de passe (min 10 car.)"
+                  placeholder="Nouveau mot de passe (10+ car.)"
+                  value={pwForm.newPassword}
+                  onChange={(e) => setPwForm({ ...pwForm, newPassword: e.target.value })}
+                  className="rounded-control border border-control bg-surface px-3 py-1.5 text-xs text-ink"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={changePasswordMutation.isPending}
+                className="rounded-control border border-control bg-surface px-3.5 py-1.5 text-xs font-semibold text-ink hover:bg-elevated"
+              >
+                Mettre a jour le mot de passe
+              </button>
+            </form>
           </section>
         </div>
       )}
@@ -643,8 +771,8 @@ export default function SettingsAdministrationPage() {
                   autoCorrect="off"
                   autoCapitalize="none"
                   spellCheck={false}
-                  value={privacyEmail}
-                  onChange={(e) => setPrivacyEmail(e.target.value)}
+                  value={exportEmail}
+                  onChange={(e) => setExportEmail(e.target.value)}
                   placeholder="contact@client.ma"
                   className="rounded-control border border-control bg-canvas px-3 py-1.5 text-xs text-ink"
                 />
@@ -654,7 +782,7 @@ export default function SettingsAdministrationPage() {
                 disabled={exportPrivacyMutation.isPending}
                 className="rounded-control bg-brand px-4 py-2 text-xs font-semibold text-brand-ink"
               >
-                Generer Archive Portabilite JSON
+                Generer et Telecharger Archive JSON
               </button>
             </form>
 
@@ -679,8 +807,8 @@ export default function SettingsAdministrationPage() {
                   autoCorrect="off"
                   autoCapitalize="none"
                   spellCheck={false}
-                  value={privacyEmail}
-                  onChange={(e) => setPrivacyEmail(e.target.value)}
+                  value={erasureEmail}
+                  onChange={(e) => setErasureEmail(e.target.value)}
                   placeholder="contact@client.ma"
                   className="rounded-control border border-control bg-canvas px-3 py-1.5 text-xs text-ink"
                 />
@@ -759,7 +887,13 @@ export default function SettingsAdministrationPage() {
                     r.requestType === 'ERASURE' && r.status === 'PENDING_REVIEW' ? (
                       <button
                         type="button"
-                        onClick={() => executeErasureMutation.mutate(r.id)}
+                        onClick={() =>
+                          setConfirmErasure({
+                            id: r.id,
+                            reference: r.reference,
+                            email: r.subjectEmail || '',
+                          })
+                        }
                         className="rounded-control bg-brand px-2.5 py-1 text-xs font-semibold text-brand-ink"
                       >
                         Executer Pseudonymisation
@@ -875,6 +1009,21 @@ export default function SettingsAdministrationPage() {
           </button>
         </form>
       </ModalDialog>
+
+      <ConfirmDialog
+        open={Boolean(confirmErasure)}
+        onClose={() => setConfirmErasure(null)}
+        title="Executer l'anonymisation Loi 09-08 / RGPD ?"
+        description={`Le dossier ${confirmErasure?.reference || ''} (${confirmErasure?.email || ''}) sera pseudonymise de maniere irreversible tout en conservant les pieces comptables legales.`}
+        confirmLabel="Executer la pseudonymisation"
+        destructive
+        busy={executeErasureMutation.isPending}
+        onConfirm={() => {
+          if (!confirmErasure) return;
+          executeErasureMutation.mutate(confirmErasure.id);
+          setConfirmErasure(null);
+        }}
+      />
     </div>
   );
 }

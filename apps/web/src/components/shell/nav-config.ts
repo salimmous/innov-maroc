@@ -534,11 +534,16 @@ export const ENTERPRISE_NAV_CATEGORIES: NavCategorySpec[] = [
   },
 ];
 
-export const QUICK_CREATE_ACTIONS = [
-  { label: 'Nouveau Client / Prospect', href: '/crm?tab=leads', category: 'CRM' },
-  { label: 'Nouveau Devis Commercial', href: '/sales?tab=quotations', category: 'Finance' },
-  { label: 'Nouvelle Facture', href: '/sales?tab=invoices', category: 'Finance' },
-  { label: 'Planifier Session Formation', href: '/training?tab=sessions', category: 'Training' },
-  { label: 'Nouvelle Tache Equipe', href: '/tasks?view=list', category: 'Operations' },
-  { label: 'Nouveau Ticket Support', href: '/support?tab=tickets', category: 'Support' },
+export const QUICK_CREATE_ACTIONS: Array<{
+  label: string;
+  href: string;
+  category: string;
+  permission?: string;
+}> = [
+  { label: 'Nouveau Client / Prospect', href: '/crm?tab=leads', category: 'CRM', permission: 'crm:write' },
+  { label: 'Nouveau Devis Commercial', href: '/sales?tab=quotations', category: 'Finance', permission: 'finance:write' },
+  { label: 'Nouvelle Facture', href: '/sales?tab=invoices', category: 'Finance', permission: 'finance:write' },
+  { label: 'Planifier Session Formation', href: '/training?tab=sessions', category: 'Training', permission: 'training:write' },
+  { label: 'Nouvelle Tache Equipe', href: '/tasks?view=list', category: 'Operations', permission: 'tasks:write' },
+  { label: 'Nouveau Ticket Support', href: '/support?tab=tickets', category: 'Support', permission: 'support:write' },
 ];
