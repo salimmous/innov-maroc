@@ -27,15 +27,15 @@ flowchart TD
     Identity360["Central Customer Identity, CRM & Customer 360"]
     Lifecycle["Acquisition, Website Forms, Appointments & UTC Follow-Up Engine"]
     Comms["Multi-Mailbox Outlook Graph & Multi-Number WhatsApp Cloud"]
-    AI["Central AI Orchestrator, 17 Governed Agents & Verified RAG KB"]
-    Auto["Universal Automation Engine (Triggers, Conditions, Branches, Delays, DLQ)"]
-    ERP["Training ERP (Profitability), Finance ERP (MAD/TVA), Contracts & Docs"]
+    AI["Unified AI Workforce (7 Canonical Agents, 24 Seeded Personas) & RAG KB"]
+    Auto["Native Automation Engine (Outbox Bus, Delays, Branches, Registry, DLQ)"]
+    ERP["Training ERP (Profitability, Cert PDF/Verify), Finance ERP (MAD/TVA), Contracts & Docs"]
     Ops["HR, Projects, Attendance, Internal Approvals, Support SLA & Marketing"]
     Exec["CEO Command Center, Loss Prevention Center & Law 09-08 Privacy"]
   end
 
   subgraph Persistence["Data, Queues & Storage"]
-    PG[("PostgreSQL 16 + Prisma ORM (93 Relational Tables)")]
+    PG[("PostgreSQL 16 + Prisma ORM (111 Models / 112 SQL Tables)")]
     Jobs["BullMQ + Redis (with Durable PostgreSQL Queue Fallback)"]
     Vault["SHA-256 Content Vault + Verified JSON Snapshot Backups"]
   end

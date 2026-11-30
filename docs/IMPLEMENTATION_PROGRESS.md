@@ -1,0 +1,24 @@
+# INNOV MAROC OS - Implementation Progress Log
+
+## Completed Remediation Waves (Verified 2026-11-30)
+1. **Batch 1 — Critical Security, AI Policy, Finance & Frontend Data Binding (`34` files)**:
+   - Enabled NestJS `rawBody: true`, gated Swagger in production, added recursive HTTP envelope secret redaction, constrained Socket.IO CORS to `CORS_ORIGINS`, blocked duplicate MFA setup, rate-limited `/auth/login`, enforced Team RBAC escalation checks and cryptographically random initial passwords.
+   - Sanitized public `/health` output (503 on DB failure), added document permission & `25 MB` upload limits, fixed task ownership checks, fixed CSV/Excel formula injection and `MANAGER` report filters, blocked invalid Finance transitions (`globalDiscountMad < 0`, converting `CONVERTED` quotes, reverting paid invoices, unapproved non-`DRAFT` expenses).
+   - Fixed Portal secret projections (`communications` & `integrations`), `AiPolicyGuardService` allowlist (`&&`->`||`), `amountMad > 0` approval gate, CIN/RIB redaction, KB+Memory prompt injection in `AiWorkforceService`, `TrainingProgramme.description` query fix, RelayRouter/OpenAI gateway config, frontend single-flight 401 refresh lock, live Inbox compose, Overview/Customer-360/Calendar bindings.
+2. **Native Outbox & `n8n` Removal**:
+   - Deleted `infra/n8n/`, migrated `OutboxService` default destination to `NATIVE_AUTOMATION` with in-process pub/sub subscriber dispatch, converted `N8nAutomationAdapter` to `NativeAutomationAdapter`, and replaced `/webhooks/n8n` with `/webhooks/signed`.
+3. **`JobsService` BullMQ & DB Recovery Repair**:
+   - Dedicated `IORedis` connection per BullMQ `Worker`, late handler initialization fix in `onModuleInit`, BullMQ -> `background_jobs` status sync, atomic conditional claims, stale `ACTIVE` recovery (>5 min), and explicit errors when handlers are missing.
+4. **Native Automation Engine Completion**:
+   - Registered `automations-delayed:delayed-workflow-step` and Outbox `LEAD_CREATED` subscriber in `AutomationsService`, implemented durable `DELAY` pause/resume + per-step idempotency + `AND`/`OR` logic + `approvalRoleCode` verification + real `ADD_MARKETING_SEGMENT` & `SEND_APPROVED_MESSAGE` SMTP flow + `pause`/`resume`/`validate`/`metrics` endpoints and unit specs.
+5. **Production Secrets, Campaign SMTP & Unified AI Orchestration**:
+   - Added fail-fast checks for dev/placeholder secrets when `NODE_ENV === 'production'`, wired `campaigns:dispatch_campaign` via `nodemailer` + `GET /marketing/analytics`, and unified `AiOrchestratorService` onto `AiPolicyGuardService`, `AiModelGatewayService`, and `CustomerMemoryService`.
+6. **Transactional Training, CRM, Finance & Portal Checks + Additive Migration**:
+   - Added `$transaction` locking and duplicate/cancelled guards across `TrainingService`, `CrmService`, and `FinanceService` (including room conflict detection, certificate PDF + public verification, overpayment guard, and payment re-verification lock); enforced Portal `scopesJson` across all routes + dropped `?token=` query acceptance + added `/portal/documents/:id/download`.
+   - Deployed additive migration `20261130001819_additive_indexes_and_native_outbox` to `innov_maroc_os` and `innov_maroc_os_test`.
+7. **Frontend Visual Workflow Studio, `ConfirmDialog` & RBAC Guards**:
+   - Built visual node workflow editor + branch/step/delay/role controls + step log inspector in `/automations`, added `ConfirmDialog` across destructive actions (`/documents`, `/support`, `/lifecycle`, `/marketing`, `/settings`, `/automations`), separated privacy export/erasure state with JSON download, added Password Change & MFA Disable forms, wired date-filtered exports across backend + `/reports` + `/sales`, cleared hardcoded login email, and added permission guards in `AppShell` and `AppHeader`.
+8. **Deep Audit Hardening Wave (`feat/native-automation-hardening`)**:
+   - Enabled strict `ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true })` in `main.ts` and all 4 E2E apps, added `ExecuteWorkforceActionDto`, `ToggleWorkflowDto`, `TriggerAutomationDto`, `EnqueueOutboxDto`, and `SignedInboundWebhookDto`, and removed insecure default secrets from `docker-compose.yml` into `docker-compose.dev.yml`.
+   - Added `WORKFLOW_ACTION_REGISTRY` with RBAC/allowlist/timeout enforcement and parallel branch execution in `AutomationsService`; implemented Microsoft Graph OAuth callback, token refresh, live `me/sendMail`/`delta` sync, and live WhatsApp Cloud `/messages` dispatch in `IntegrationsModule` + `CommunicationsModule`.
+   - Expanded tests to `7/7` API unit suites (`25/25`), `3/3` Web test files (`13/13`), and `4/4` E2E suites (`29/29`), and reconciled all root markdown counts/endpoints against PostgreSQL (`111` models / `112` tables / `6` migrations) and `7` core AI agents (`24` total seeded personas).

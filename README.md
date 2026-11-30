@@ -1,6 +1,6 @@
 # INNOV MAROC Business OS
 
-Production-grade centralized **Business Operating System** (Enterprise CRM + Training ERP + Commercial Finance + Unified Outlook & WhatsApp Inbox + 10 Specialized AI Agents + Automation Engine) engineered for **Groupe INNOV MAROC** (`https://innov-maroc.com/`, Casablanca).
+Production-grade centralized **Business Operating System** (Enterprise CRM + Training ERP + Commercial Finance + Unified Outlook & WhatsApp Inbox + 7-Agent Autonomous AI Workforce + Native Automation Engine) engineered for **Groupe INNOV MAROC** (`https://innov-maroc.com/`, Casablanca).
 
 ---
 
@@ -19,10 +19,10 @@ Production-grade centralized **Business Operating System** (Enterprise CRM + Tra
 ## Technology Stack
 
 - **Frontend (`apps/web`)**: Next.js 15 (App Router), React 19, TypeScript, Tailwind CSS, TanStack Query v5, React Hook Form + Zod, PWA (`manifest.webmanifest` + Service Worker), dedicated Mobile Bottom-Bar & Responsive `@container` Tables, Native `<dialog>` Modals, CSS `light-dark()` WCAG AAA Theme Tokens.
-- **Backend (`apps/api`)**: NestJS 10, TypeScript, REST `/api/v1` + OpenAPI Swagger (`/api/docs`), Socket.IO Realtime Gateway (`/events`), `helmet`, `@nestjs/throttler`, `bcryptjs` + RFC 6238 TOTP MFA, AES-256-GCM Credential Vault, 10-Role / 27-Permission RBAC.
-- **Database (`apps/api/prisma`)**: PostgreSQL 16 + Prisma ORM (`6.5.0`) across **63 normalized relational tables** with migrations and soft deletion.
-- **Background Processing**: `BullMQ` + `ioredis` with automatic durable PostgreSQL queue + exponential retry + Dead-Letter Queue (`DEAD_LETTER`) fallback when local Redis is offline.
-- **AI System**: Central AI Orchestrator + 10 Specialized Agents grounded on the 8-section verified INNOV MAROC knowledge base, CNDP Law 09-08 PII redaction, and mandatory human approval gates for commercial offers.
+- **Backend (`apps/api`)**: NestJS 11, TypeScript, REST `/api/v1` + OpenAPI Swagger (`/api/docs`, gated in production), Socket.IO Realtime Gateway (`/events`), `helmet`, `@nestjs/throttler`, strict `ValidationPipe` (`whitelist: true, forbidNonWhitelisted: true`), `bcryptjs` + RFC 6238 TOTP MFA, AES-256-GCM Credential Vault, RBAC.
+- **Database (`apps/api/prisma`)**: PostgreSQL 16 + Prisma ORM (`6.5.0`) across **111 Prisma models (`112` SQL tables across 6 migrations)** with soft deletion.
+- **Background Processing & Native Automations**: `BullMQ` + `ioredis` (dedicated worker connections) with automatic durable PostgreSQL queue + exponential retry + Dead-Letter Queue (`DEAD_LETTER`) + Transactional Outbox (`NATIVE_AUTOMATION` in-process pub/sub, zero external `n8n` dependency).
+- **AI System**: Unified AI Orchestrator + 7 Canonical Workforce Agents (covering 24 seeded personas) grounded on the verified INNOV MAROC knowledge base, isolated `CustomerMemoryEntry`, CNDP Law 09-08 PII redaction, prompt-injection firewall, and human approval gates.
 
 ---
 

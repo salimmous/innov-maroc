@@ -27,18 +27,17 @@
   - `ai-workforce.service.ts` + updated `seed.ts`: Seed and wire the 7 canonical autonomous agents (`ai-supervisor`, `customer-experience-agent`, `sales-conversion-agent`, `training-advisor-agent`, `customer-success-agent`, `operations-agent`, `ceo-intelligence-agent`) with full versioned contracts, skill bindings, validated -> executed -> verified -> audit-logged tool execution.
 - **Acceptance Criteria**: Approved routine actions execute autonomously and write verified audit logs; sensitive actions return `PENDING_APPROVAL` without mutating financial/critical records; prompt injections are blocked and logged; 5-language eval suite executes end-to-end with 100% deterministic policy pass rate.
 
-## Phase 4: Transactional Outbox, n8n Integration & Communications Security Hardening
+## Phase 4: Transactional Outbox, Native Automation Bus & Communications Security Hardening
 - **Scope**:
-  - `outbox.service.ts` + controller (`OutboxModule` / inside `JobsModule`): Atomic transactional outbox enqueue (`enqueueInTx`), idempotent deduplication, scheduled dispatcher with exponential backoff, Dead-Letter queue and manual replay.
-  - `N8N_AUTOMATION` adapter in `IntegrationsModule`: Signed outbound webhook dispatch (`X-Innov-Outbox-Signature` HMAC-SHA256) from Outbox to n8n + signed inbound callback `POST /api/v1/integrations/webhooks/n8n` (HMAC verified + idempotent).
-  - Reusable n8n workflow blueprints committed in `infra/n8n/workflows/`.
-  - Webhook signature hardening: WhatsApp `x-hub-signature-256` (`META_APP_SECRET`) and Microsoft Graph `clientState` (`MS_GRAPH_WEBHOOK_CLIENT_STATE`) verification; 5-language (`ES` included) communication analysis and attachment verification.
-- **Acceptance Criteria**: Forged signatures rejected with HTTP 401/403; duplicate events deduplicated idempotently; outbox records persist atomically and replay cleanly from DLQ.
+  - `outbox.service.ts`: Atomic transactional outbox enqueue (`enqueueInTx`), idempotent deduplication, native in-process pub/sub subscriber dispatch, optional external signed webhooks (`EXTERNAL_WEBHOOK`), scheduled dispatcher with exponential backoff, Dead-Letter queue and manual replay.
+  - `NATIVE_AUTOMATION` adapter in `IntegrationsModule`: Native workflow orchestration + signed inbound callback `POST /api/v1/integrations/webhooks/signed` (HMAC verified + idempotent). External `n8n` blueprints and adapters removed.
+  - Webhook signature hardening: WhatsApp `x-hub-signature-256` (`META_APP_SECRET`, fail-closed in production) and Microsoft Graph `clientState` (`MS_GRAPH_WEBHOOK_CLIENT_STATE`, fail-closed in production); 5-language (`ES` included) communication analysis and attachment verification.
+- **Acceptance Criteria**: Forged signatures rejected with HTTP 401/403; duplicate events deduplicated idempotently; outbox records persist atomically, dispatch natively, and replay cleanly from DLQ.
 
 ## Phase 5: Light Enterprise UI Control Centers
 - **Scope**:
-  - Upgrade `/ai-agents` with 6 functional tabs: 7-Agent Workforce (mission, instruction versioning, skills, limits, pause/resume), Skills Registry, Model Gateway & Routing/Cost, Customer Memory vs Knowledge Base, 5-Language AI Evaluations Runner, Approvals & Audit Trail.
-  - Upgrade `/settings` (`Integrations` & `Queues` tabs) with `N8N_AUTOMATION` adapter status, Transactional Outbox monitor, manual dispatch, and DLQ replay.
+  - Upgrade `/ai-agents` with 6 functional tabs and `/automations` with interactive node workflow builder + step log inspector.
+  - Upgrade `/settings` (`Integrations` & `Queues` tabs) with `NATIVE_AUTOMATION` adapter status, Transactional Outbox monitor, manual dispatch, DLQ replay, Password Change & MFA Disable, and Law 09-08 JSON download.
 - **Acceptance Criteria**: Zero dead buttons; all actions execute real API endpoints; consistent white enterprise design tokens; `tsc --noEmit`, Vitest, and `next build` pass cleanly.
 
 ## Phase 6: Automated Verification & Production Documentation
