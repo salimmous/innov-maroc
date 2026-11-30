@@ -36,8 +36,11 @@ pnpm --filter @innov/web build
 
 ---
 
-## Master Production AI Workforce, Outbox & Enterprise UI Verification (2026-11-29)
-- **Database Migration**: `20261129171500_ai_workforce_outbox_n8n` deployed via `prisma migrate deploy` to `innov_maroc_os` and `innov_maroc_os_test` (`102` tables total).
-- **Backend Unit Tests (`pnpm --filter @innov/api test`)**: `5/5` suites (`13/13` tests passed), covering Crypto, CRM, Automations, Legacy AI Guards, and Production AI Workforce (5 languages `FR`/`DARIJA`/`AR`/`EN`/`ES`, prompt injection blocking, autonomous vs gated action policies, dynamic Model Gateway routing & fallback).
-- **Backend E2E Integration Tests (`jest-e2e --runInBand`)**: `4/4` suites (`29/29` tests passed), including `ai-workforce-production.e2e-spec.ts` verifying 7 core agents, instruction versioning, Skills Registry, autonomous routine task creation + verification, financial/discount approval gating, prompt injection blocking, isolated customer memory, 100% pass rate on the 5-language AI evaluation suite, Transactional Outbox idempotency/replay, and n8n/WhatsApp HMAC signature validation.
-- **Frontend Verification (`@innov/web`)**: `tsc --noEmit` (`0` errors), Vitest `10/10` tests passed, Next.js `next build` (`24/24` pages compiled), live `HTTP 200` verified across all workspace routes.
+## Master Production AI Workforce, Native Automation & Enterprise UI Verification (Updated 2026-11-30)
+
+> Full current verification ledger in [docs/TESTING_REPORT.md](docs/TESTING_REPORT.md).
+
+- **Database Migrations**: `7/7` applied (`20261130020500_enterprise_hardening_locks_auth_indexes` deployed to `innov_maroc_os` and `innov_maroc_os_test`, `114` tables / `113` Prisma models).
+- **Backend Unit Tests (`pnpm --filter @innov/api test`)**: `9/9` suites (`34/34` tests passed in `5.939s`), covering Crypto/Prod Secrets, `JwtStrategy` prod checks, CRM, Jobs/Outbox concurrency/recovery/DLQ, Automations + Hardening (`evaluateConditions` prototype/`null` safety, `reject`, `pause`, `resume`, `cancel`, crash recovery), Legacy AI Guards, `AiPolicyGuardService`, and Production AI Workforce.
+- **Backend E2E Integration Tests (`jest-e2e --runInBand`)**: `5/5` suites (`35/35` tests passed in `15.993s`) with strict `ValidationPipe` (`whitelist: true, forbidNonWhitelisted: true`) + `rawBody: true`, verifying full Business OS workflows, Enterprise Hardening regressions (JWT `tokenVersion` revoke, AI domain RBAC `403`, Meta WhatsApp fail-closed HMAC & zero `N8N_AUTOMATION`, CSV formula escaping + Law 09-08 opt-out, Payment refund atomicity, Workflow version snapshots + rejection), Autonomous Lifecycle, and 7-agent AI Workforce + Evals.
+- **Frontend Verification (`@innov/web`)**: `tsc --noEmit` (`0` errors), Vitest `5/5` files (`18/18` tests passed in `1.09s`), Next.js `next build` (`24/24` pages compiled).

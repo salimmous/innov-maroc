@@ -120,8 +120,14 @@ export class AiModelGatewayService {
     private readonly prisma: PrismaService,
     private readonly config: ConfigService,
   ) {
-    const openaiKey = this.config.get<string>('OPENAI_API_KEY')?.trim();
-    this.openai = openaiKey ? new OpenAI({ apiKey: openaiKey }) : null;
+    const openaiKey =
+      this.config.get<string>('RELAYROUTER_API_KEY')?.trim() ||
+      this.config.get<string>('OPENAI_API_KEY')?.trim();
+    const baseURL =
+      this.config.get<string>('RELAYROUTER_BASE_URL')?.trim() ||
+      this.config.get<string>('OPENAI_BASE_URL')?.trim() ||
+      undefined;
+    this.openai = openaiKey ? new OpenAI({ apiKey: openaiKey, ...(baseURL ? { baseURL } : {}) }) : null;
   }
 
   getProviderHealth() {
@@ -226,10 +232,13 @@ export class AiModelGatewayService {
     try {
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
         target.model,
-      )}:generateContent?key=${encodeURIComponent(apiKey)}`;
+      )}:generateContent`;
       const res = await fetch(url, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey,
+        },
         signal: controller.signal,
         body: JSON.stringify({
           systemInstruction: { parts: [{ text: req.systemPrompt }] },
@@ -264,15 +273,18 @@ export class AiModelGatewayService {
     if (!this.openai) {
       throw new Error('OPENAI_API_KEY not configured');
     }
-    const completion = await this.openai.chat.completions.create({
-      model: target.model,
-      temperature: req.temperature ?? 0.2,
-      max_tokens: req.maxTokens ?? 1000,
-      messages: [
-        { role: 'system', content: req.systemPrompt },
-        { role: 'user', content: req.userPrompt },
-      ],
-    });
+    const completion = await this.openai.chat.completions.create(
+      {
+        model: target.model,
+        temperature: req.temperature ?? 0.2,
+        max_tokens: req.maxTokens ?? 1000,
+        messages: [
+          { role: 'system', content: req.systemPrompt },
+          { role: 'user', content: req.userPrompt },
+        ],
+      },
+      { timeout: req.timeoutMs || 20000 },
+    );
     return {
       text: completion.choices[0]?.message?.content?.trim() || '',
       promptTokens: completion.usage?.prompt_tokens ?? 0,
@@ -282,10 +294,14 @@ export class AiModelGatewayService {
 
   async generate(req: ModelGatewayRequest): Promise<ModelGatewayResponse> {
     const startMs = Date.now();
-    const { targets } = await this.resolveRouteChain(req.taskTier);
+    const { targets, dailyBudgetUsd } = await this.resolveRouteChain(req.taskTier);
     const attempts: ModelGatewayResponse['providerAttempts'] = [];
 
-    const withinCap = await this.isWithinDailyCostCap(req.agentId, req.agentDailyCapUsd);
+    const effectiveCap =
+      req.agentDailyCapUsd && req.agentDailyCapUsd > 0
+        ? Math.min(req.agentDailyCapUsd, dailyBudgetUsd || req.agentDailyCapUsd)
+        : dailyBudgetUsd;
+    const withinCap = await this.isWithinDailyCostCap(req.agentId, effectiveCap);
     if (!withinCap) {
       return {
         text: null,
@@ -373,6 +389,25 @@ export class AiModelGatewayService {
       providers: this.getProviderHealth(),
       policies: existing,
     };
+  }
+
+  async ensureDefaultRoutePolicy(input: {
+    taskTier: ModelTaskTier;
+    label: string;
+    primaryProvider: 'GEMINI' | 'OPENAI';
+    primaryModel: string;
+    fallbackChainJson?: any[];
+    maxLatencyMs?: number;
+    inputCostPer1kUsd?: number;
+    outputCostPer1kUsd?: number;
+    dailyBudgetUsd?: number;
+    isActive?: boolean;
+  }) {
+    const existing = await this.prisma.aiModelRoutePolicy.findUnique({
+      where: { taskTier: input.taskTier },
+    });
+    if (existing) return existing;
+    return this.upsertRoutePolicy(input);
   }
 
   async upsertRoutePolicy(input: {

@@ -5,8 +5,9 @@ import Link from 'next/link';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Bot, Send, X } from 'lucide-react';
+import { io, Socket } from 'socket.io-client';
 import { useAuth } from '@/lib/auth-context';
-import { apiFetch } from '@/lib/api';
+import { API_BASE_URL, apiFetch, getStoredAccessToken } from '@/lib/api';
 import { BreadcrumbItem } from '@/components/ui/breadcrumbs';
 import { EnterpriseIcon, SideDrawer, StatusBadge } from '@/components/ui/primitives';
 import { AppHeader } from './app-header';
@@ -99,12 +100,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       scroller.scrollTo({ left: 0, behavior: 'auto' });
     };
 
+    let closeTimer: ReturnType<typeof setTimeout> | undefined;
     const closeDrawer = () => {
       if (!drawer.open) return;
       scroller.scrollTo({ left: scroller.offsetWidth, behavior: 'auto' });
       // Fallback close if IntersectionObserver doesn't run in reduced/jsdom environments
-      setTimeout(() => {
-        if (drawer.open && !mobileMenuOpen) drawer.close();
+      closeTimer = setTimeout(() => {
+        if (drawer.open) drawer.close();
       }, 280);
     };
 
@@ -113,6 +115,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     } else if (drawer.open) {
       closeDrawer();
     }
+    return () => {
+      if (closeTimer) clearTimeout(closeTimer);
+    };
   }, [mobileMenuOpen]);
 
   useEffect(() => {
@@ -163,6 +168,31 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     };
   }, []);
 
+  useEffect(() => {
+    if (!user) return;
+    const token = getStoredAccessToken();
+    if (!token) return;
+    const wsBase = API_BASE_URL.replace(/\/api\/v1\/?$/, '');
+    let socket: Socket | null = null;
+    try {
+      socket = io(`${wsBase}/events`, {
+        auth: { token },
+        transports: ['websocket', 'polling'],
+        reconnectionAttempts: 3,
+      });
+      socket.onAny(() => {
+        queryClient.invalidateQueries({ queryKey: ['notifications'] });
+        queryClient.invalidateQueries({ queryKey: ['dashboard'] });
+        queryClient.invalidateQueries({ queryKey: ['approvals'] });
+      });
+    } catch {
+      // Realtime optional fallback to polling
+    }
+    return () => {
+      socket?.disconnect();
+    };
+  }, [user, queryClient]);
+
   const notificationsQuery = useQuery({
     queryKey: ['notifications'],
     queryFn: () => apiFetch<any[]>('/team/notifications'),
@@ -179,9 +209,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       apiFetch<any>('/ai/orchestrate', {
         method: 'POST',
         body: JSON.stringify({
-          agentKey: 'reporting-agent',
-          taskType: 'EXECUTIVE_QUERY',
-          inputText: text,
+          task: text,
+          payload: {
+            source: 'executive_drawer',
+            taskType: 'EXECUTIVE_QUERY',
+            inputText: text,
+          },
         }),
       }),
     onSuccess: (res) => {
@@ -370,11 +403,43 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           onOpenAiDrawer={() => setAiDrawerOpen(true)}
           unreadNotifs={unreadNotifs}
           user={user}
+          hasPermission={hasPermission}
           onLogout={handleLogout}
         />
 
         <main className="flex-1 px-4 sm:px-6 lg:px-8 py-5 sm:py-6 max-w-[1440px] w-full mx-auto space-y-6">
-          {children}
+          {(() => {
+            const matchedNav = ENTERPRISE_NAV_CATEGORIES.flatMap((c) => c.items).find(
+              (item) => pathname === item.path || pathname.startsWith(`${item.path}/`),
+            );
+            const routeBlocked = Boolean(
+              matchedNav?.permission && !hasPermission(matchedNav.permission),
+            );
+            if (routeBlocked) {
+              const fallbackHref = flatVisibleItems[0]?.href || '/tasks';
+              return (
+                <section
+                  role="alert"
+                  className="rounded-panel border border-edge bg-surface p-8 max-w-lg mx-auto text-center space-y-3 my-8"
+                >
+                  <h1 className="text-base font-semibold text-ink">
+                    Acces restreint par gouvernance RBAC
+                  </h1>
+                  <p className="text-xs text-muted leading-relaxed">
+                    Votre profil ({user.roles.join(', ')}) ne dispose pas de la permission requise (
+                    <code className="font-mono">{matchedNav?.permission}</code>) pour consulter ce module.
+                  </p>
+                  <Link
+                    href={fallbackHref}
+                    className="inline-flex items-center justify-center rounded-control bg-brand hover:bg-brand-hover px-4 py-2 text-xs font-medium text-white"
+                  >
+                    Revenir a mon espace autorise
+                  </Link>
+                </section>
+              );
+            }
+            return children;
+          })()}
         </main>
       </div>
 
@@ -579,20 +644,33 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             <div className="rounded-panel border border-edge bg-surface p-4 space-y-2">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs font-semibold text-ink">
-                  Reponse IA ({aiResult.agentKey || 'orchestrator'})
+                  Reponse IA ({aiResult.routedToAgent || aiResult.execution?.agent?.slug || aiResult.agentKey || 'orchestrator'})
                 </span>
                 <StatusBadge
-                  tone={aiResult.status === 'COMPLETED' ? 'success' : 'warning'}
-                  label={aiResult.status || 'TRACE'}
+                  tone={
+                    (aiResult.execution?.status || aiResult.status) === 'COMPLETED'
+                      ? 'success'
+                      : 'warning'
+                  }
+                  label={aiResult.execution?.status || aiResult.status || 'TRACE'}
                 />
               </div>
               <pre className="whitespace-pre-wrap font-sans text-xs text-ink leading-relaxed m-0">
-                {typeof aiResult.output === 'string'
-                  ? aiResult.output
-                  : aiResult.summary ||
-                    aiResult.output?.summary ||
-                    aiResult.output?.recommendation ||
-                    JSON.stringify(aiResult.output || aiResult, null, 2)}
+                {(() => {
+                  const exec = aiResult.execution || aiResult;
+                  const out = exec.outputJson ?? exec.output ?? exec.verifiedResult;
+                  if (typeof out === 'string') return out;
+                  if (out && typeof out === 'object') {
+                    return (
+                      out.summary ||
+                      out.recommendation ||
+                      out.draftResponse ||
+                      out.message ||
+                      JSON.stringify(out, null, 2)
+                    );
+                  }
+                  return exec.summary || JSON.stringify(aiResult, null, 2);
+                })()}
               </pre>
             </div>
           )}

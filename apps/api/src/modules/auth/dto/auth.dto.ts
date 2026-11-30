@@ -24,6 +24,13 @@ export class RefreshTokenDto {
   refreshToken: string;
 }
 
+export class LogoutDto {
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  refreshToken?: string;
+}
+
 export class VerifyMfaDto {
   @ApiProperty()
   @IsString()

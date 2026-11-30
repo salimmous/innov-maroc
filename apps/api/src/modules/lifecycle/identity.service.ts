@@ -2,9 +2,13 @@ import {
   BadRequestException,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
-import { FollowUpTaskStatus, LanguageCode, Prisma } from '@prisma/client';
+import { Cron, CronExpression } from '@nestjs/schedule';
+import { ContractStatus, FollowUpTaskStatus, LanguageCode, Prisma } from '@prisma/client';
+import { createHash } from 'node:crypto';
 import { PrismaService } from '../../common/prisma/prisma.service';
+import { OutboxService } from '../jobs/jobs.module';
 
 export interface IdentityResolutionInput {
   email?: string | null;
@@ -21,7 +25,104 @@ export interface IdentityResolutionInput {
 
 @Injectable()
 export class IdentityService {
-  constructor(private readonly prisma: PrismaService) {}
+  private isSweepingRetentionTriggers = false;
+
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly outbox?: OutboxService,
+  ) {}
+
+  @Cron(CronExpression.EVERY_DAY_AT_9AM)
+  async sweepInactiveCustomersAndExpiringContracts(): Promise<{
+    inactiveQueued: number;
+    contractsQueued: number;
+  }> {
+    if (this.isSweepingRetentionTriggers || !this.outbox) {
+      return { inactiveQueued: 0, contractsQueued: 0 };
+    }
+    this.isSweepingRetentionTriggers = true;
+    try {
+      const now = new Date();
+      const monthKey = now.toISOString().slice(0, 7);
+      const inactiveCutoff = new Date(now.getTime() - 60 * 24 * 3600 * 1000);
+      const expiringCutoff = new Date(now.getTime() + 30 * 24 * 3600 * 1000);
+
+      const [inactiveCustomers, expiringContracts] = await Promise.all([
+        this.prisma.customer.findMany({
+          where: {
+            deletedAt: null,
+            lastInteractionAt: { lt: inactiveCutoff },
+          },
+          select: {
+            id: true,
+            customerCode: true,
+            displayName: true,
+            billingEmail: true,
+            accountManagerId: true,
+            lastInteractionAt: true,
+          },
+          take: 50,
+        }),
+        this.prisma.contract.findMany({
+          where: {
+            status: ContractStatus.ACTIVE,
+            endDate: { gte: now, lte: expiringCutoff },
+          },
+          select: {
+            id: true,
+            reference: true,
+            title: true,
+            customerId: true,
+            endDate: true,
+          },
+          take: 50,
+        }),
+      ]);
+
+      let inactiveQueued = 0;
+      for (const cust of inactiveCustomers) {
+        await this.outbox.enqueue({
+          aggregateType: 'Customer',
+          aggregateId: cust.id,
+          eventType: 'CUSTOMER_INACTIVE',
+          idempotencyKey: `customer-inactive:${cust.id}:${monthKey}`,
+          destination: 'NATIVE_AUTOMATION',
+          payload: {
+            customerId: cust.id,
+            customerCode: cust.customerCode,
+            displayName: cust.displayName,
+            email: cust.billingEmail,
+            ownerId: cust.accountManagerId,
+            lastInteractionAt: cust.lastInteractionAt?.toISOString() || null,
+          },
+        });
+        inactiveQueued++;
+      }
+
+      let contractsQueued = 0;
+      for (const ctr of expiringContracts) {
+        await this.outbox.enqueue({
+          aggregateType: 'Contract',
+          aggregateId: ctr.id,
+          eventType: 'CONTRACT_EXPIRING',
+          idempotencyKey: `contract-expiring:${ctr.id}:${monthKey}`,
+          destination: 'NATIVE_AUTOMATION',
+          payload: {
+            contractId: ctr.id,
+            reference: ctr.reference,
+            title: ctr.title,
+            customerId: ctr.customerId,
+            endDate: ctr.endDate?.toISOString() || null,
+          },
+        });
+        contractsQueued++;
+      }
+
+      return { inactiveQueued, contractsQueued };
+    } finally {
+      this.isSweepingRetentionTriggers = false;
+    }
+  }
 
   normalizeEmail(email?: string | null): string | null {
     if (!email) return null;
@@ -46,10 +147,9 @@ export class IdentityService {
   }
 
   private async nextIdentityRef(): Promise<string> {
-    const year = new Date().getFullYear();
-    const count = await this.prisma.customerIdentity.count();
-    const rand = Math.floor(100 + Math.random() * 900);
-    return `IDN-${year}-${String(count + 1).padStart(4, '0')}-${rand}`;
+    return this.prisma.nextDocumentReference('IDN', () =>
+      this.prisma.customerIdentity.count(),
+    );
   }
 
   /**
@@ -507,6 +607,9 @@ export class IdentityService {
     if (!primary || !secondary) {
       throw new NotFoundException('Primary or secondary identity not found');
     }
+    if (primary.mergedIntoIdentityId || secondary.mergedIntoIdentityId) {
+      throw new BadRequestException('Cannot merge an already merged identity');
+    }
 
     const mergedEmails = Array.from(
       new Set([
@@ -527,48 +630,91 @@ export class IdentityService {
       ]),
     );
 
-    await this.prisma.$transaction([
-      this.prisma.customerIdentityPoint.updateMany({
+    await this.prisma.$transaction(async (tx) => {
+      const existingPrimaryPoints = await tx.customerIdentityPoint.findMany({
+        where: { identityId: primary.id },
+        select: { pointType: true, normalizedValue: true },
+      });
+      const existingPointKeys = new Set(
+        existingPrimaryPoints.map((p) => `${p.pointType}:${p.normalizedValue}`),
+      );
+      const secPoints = await tx.customerIdentityPoint.findMany({
+        where: { identityId: secondary.id },
+      });
+      for (const sp of secPoints) {
+        const key = `${sp.pointType}:${sp.normalizedValue}`;
+        if (existingPointKeys.has(key)) {
+          await tx.customerIdentityPoint.delete({ where: { id: sp.id } });
+        } else {
+          await tx.customerIdentityPoint.update({
+            where: { id: sp.id },
+            data: { identityId: primary.id },
+          });
+          existingPointKeys.add(key);
+        }
+      }
+
+      await tx.leadInterest.updateMany({
         where: { identityId: secondary.id },
         data: { identityId: primary.id },
-      }),
-      this.prisma.leadInterest.updateMany({
+      });
+      await tx.consentRecord.updateMany({
         where: { identityId: secondary.id },
         data: { identityId: primary.id },
-      }),
-      this.prisma.consentRecord.updateMany({
+      });
+      await tx.acquisitionEvent.updateMany({
         where: { identityId: secondary.id },
         data: { identityId: primary.id },
-      }),
-      this.prisma.acquisitionEvent.updateMany({
+      });
+      await tx.communicationThread.updateMany({
         where: { identityId: secondary.id },
         data: { identityId: primary.id },
-      }),
-      this.prisma.communicationThread.updateMany({
+      });
+      await tx.customerActivity.updateMany({
         where: { identityId: secondary.id },
         data: { identityId: primary.id },
-      }),
-      this.prisma.customerActivity.updateMany({
+      });
+      await tx.customerTimelineEvent.updateMany({
         where: { identityId: secondary.id },
         data: { identityId: primary.id },
-      }),
-      this.prisma.customerTimelineEvent.updateMany({
+      });
+      await tx.appointmentRequest.updateMany({
         where: { identityId: secondary.id },
         data: { identityId: primary.id },
-      }),
-      this.prisma.appointmentRequest.updateMany({
+      });
+      await tx.appointment.updateMany({
         where: { identityId: secondary.id },
         data: { identityId: primary.id },
-      }),
-      this.prisma.appointment.updateMany({
-        where: { identityId: secondary.id },
-        data: { identityId: primary.id },
-      }),
-      this.prisma.followUpTask.updateMany({
+      });
+      await tx.followUpTask.updateMany({
         where: { identityId: secondary.id },
         data: { identityId: primary.id, updatedAt: new Date() },
-      }),
-      this.prisma.duplicateCandidate.updateMany({
+      });
+      await tx.customerMemoryEntry.updateMany({
+        where: { identityId: secondary.id },
+        data: { identityId: primary.id },
+      });
+      await tx.supportTicket.updateMany({
+        where: { identityId: secondary.id },
+        data: { identityId: primary.id },
+      });
+      await tx.suppressionRecord.updateMany({
+        where: { identityId: secondary.id },
+        data: { identityId: primary.id },
+      });
+      const primaryPref = await tx.customerPreference.findUnique({
+        where: { identityId: primary.id },
+      });
+      if (primaryPref) {
+        await tx.customerPreference.deleteMany({ where: { identityId: secondary.id } });
+      } else {
+        await tx.customerPreference.updateMany({
+          where: { identityId: secondary.id },
+          data: { identityId: primary.id },
+        });
+      }
+
+      await tx.duplicateCandidate.updateMany({
         where: {
           OR: [
             { sourceIdentityId: secondary.id, targetIdentityId: primary.id },
@@ -576,16 +722,16 @@ export class IdentityService {
           ],
         },
         data: { status: 'MERGED', resolvedById: actorUserId, resolvedAt: new Date() },
-      }),
-      this.prisma.customerIdentity.update({
+      });
+      await tx.customerIdentity.update({
         where: { id: secondary.id },
         data: {
           customerId: null,
           mergedIntoIdentityId: primary.id,
           lifecycleStage: 'MERGED',
         },
-      }),
-      this.prisma.customerIdentity.update({
+      });
+      await tx.customerIdentity.update({
         where: { id: primary.id },
         data: {
           customerId: primary.customerId || secondary.customerId,
@@ -598,8 +744,17 @@ export class IdentityService {
           channelsJson: mergedChannels,
           isMarketingOnly: primary.isMarketingOnly && secondary.isMarketingOnly,
         },
-      }),
-    ]);
+      });
+      await tx.auditLog.create({
+        data: {
+          actorUserId,
+          action: 'IDENTITY_MERGED',
+          entityType: 'CustomerIdentity',
+          entityId: primary.id,
+          afterJson: { secondaryIdentityId: secondary.id, secondaryRef: secondary.reference } as any,
+        },
+      });
+    });
 
     await this.appendTimelineEvent({
       identityId: primary.id,
@@ -809,10 +964,11 @@ export class IdentityService {
     }
 
     if (finalEmail) {
+      const emailHash = createHash('sha256').update(finalEmail).digest('hex');
       await this.prisma.suppressionEntry.upsert({
         where: { email: finalEmail },
-        update: { reason },
-        create: { email: finalEmail, reason },
+        update: { reason, emailHash },
+        create: { email: finalEmail, emailHash, reason },
       });
 
       // Mark queued marketing campaign recipients as SUPPRESSED immediately

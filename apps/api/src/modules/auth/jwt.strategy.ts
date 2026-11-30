@@ -8,6 +8,8 @@ import { AuthenticatedUser } from '../../common/decorators/auth.decorators';
 interface JwtPayload {
   sub: string;
   email: string;
+  tv?: number;
+  iat?: number;
 }
 
 @Injectable()
@@ -16,12 +18,22 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     config: ConfigService,
     private readonly prisma: PrismaService,
   ) {
+    const devFallback = 'innov-maroc-dev-jwt-access-secret-key-change-in-production-2026';
+    const configuredSecret = config.get<string>('JWT_ACCESS_SECRET')?.trim();
+    if (process.env.NODE_ENV === 'production') {
+      if (
+        !configuredSecret ||
+        configuredSecret === devFallback ||
+        configuredSecret.includes('replace-') ||
+        configuredSecret.length < 32
+      ) {
+        throw new Error('JWT_ACCESS_SECRET must be configured with a strong secret in production');
+      }
+    }
     super({
       jwtFromRequest: ExtractJwt.fromAuthHeaderAsBearerToken(),
       ignoreExpiration: false,
-      secretOrKey:
-        config.get<string>('JWT_ACCESS_SECRET') ||
-        'innov-maroc-dev-jwt-access-secret-key-change-in-production-2026',
+      secretOrKey: configuredSecret || devFallback,
     });
   }
 
@@ -45,6 +57,19 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
 
     if (!user || !user.isActive || user.deletedAt) {
       throw new UnauthorizedException('Account is inactive or revoked');
+    }
+
+    const tokenVersion = (user as { tokenVersion?: number }).tokenVersion ?? 0;
+    if (payload.tv !== undefined && payload.tv !== tokenVersion) {
+      throw new UnauthorizedException('Session has been revoked');
+    }
+    const passwordChangedAt = (user as { passwordChangedAt?: Date | null }).passwordChangedAt;
+    if (
+      passwordChangedAt &&
+      typeof payload.iat === 'number' &&
+      payload.iat * 1000 < passwordChangedAt.getTime() - 1000
+    ) {
+      throw new UnauthorizedException('Session invalidated by password change');
     }
 
     const roles = user.userRoles.map((ur) => ur.role.code);

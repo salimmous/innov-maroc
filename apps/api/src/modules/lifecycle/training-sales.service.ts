@@ -18,11 +18,12 @@ export class TrainingSalesService {
     private readonly followUpService: FollowUpService,
   ) {}
 
-  private async nextCode(prefix: string, countFn: () => Promise<number>): Promise<string> {
-    const year = new Date().getFullYear();
-    const count = await countFn();
-    const rand = Math.floor(100 + Math.random() * 900);
-    return `${prefix}-${year}-${String(count + 1).padStart(4, '0')}-${rand}`;
+  private async nextCode(
+    prefix: string,
+    modelCountFn: () => Promise<number>,
+    tx?: any,
+  ): Promise<string> {
+    return this.prisma.nextDocumentReference(prefix, modelCountFn, tx);
   }
 
   /**
@@ -255,67 +256,100 @@ export class TrainingSalesService {
     },
     actorUserId: string,
   ) {
-    const opp = await this.prisma.opportunity.findUnique({ where: { id: opportunityId } });
-    if (!opp) throw new NotFoundException('Opportunity not found');
     if (!input.participants?.length) {
       throw new BadRequestException('At least one participant is required');
     }
 
-    const session = await this.prisma.trainingSession.findUnique({
-      where: { id: input.sessionId },
-      include: { _count: { select: { registrations: true } } },
-    });
-    if (!session) throw new NotFoundException('Training session not found');
+    const { opp, session, createdRegistrations } = await this.prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT id FROM "training_sessions" WHERE id = ${input.sessionId}::uuid FOR UPDATE`;
+      const oppRecord = await tx.opportunity.findUnique({ where: { id: opportunityId } });
+      if (!oppRecord) throw new NotFoundException('Opportunity not found');
 
-    let currentConfirmed = await this.prisma.registration.count({
-      where: {
-        sessionId: session.id,
-        status: { in: [RegistrationStatus.CONFIRMED, RegistrationStatus.COMPLETED] },
-      },
-    });
+      const sessionRecord = await tx.trainingSession.findUnique({
+        where: { id: input.sessionId },
+      });
+      if (!sessionRecord) throw new NotFoundException('Training session not found');
 
-    const createdRegistrations = [];
-    for (const p of input.participants) {
-      const participant = await this.prisma.participant.create({
-        data: {
-          companyId: opp.companyId,
-          contactId: opp.contactId,
-          firstName: p.firstName.trim(),
-          lastName: p.lastName.trim(),
-          email: p.email.trim().toLowerCase(),
-          phone: p.phone || null,
-          jobTitle: p.jobTitle || null,
+      let currentConfirmed = await tx.registration.count({
+        where: {
+          sessionId: sessionRecord.id,
+          status: { in: [RegistrationStatus.CONFIRMED, RegistrationStatus.COMPLETED] },
         },
       });
 
-      const hasSeat = currentConfirmed < session.capacity;
-      if (hasSeat) currentConfirmed++;
-      const regRef = await this.nextCode('REG', () => this.prisma.registration.count());
+      const created: any[] = [];
+      for (const p of input.participants) {
+        const participantEmail = p.email.trim().toLowerCase();
+        let participant = await tx.participant.findFirst({
+          where: { email: { equals: participantEmail, mode: 'insensitive' } },
+        });
+        if (!participant) {
+          participant = await tx.participant.create({
+            data: {
+              companyId: oppRecord.companyId,
+              contactId: oppRecord.contactId,
+              firstName: p.firstName.trim(),
+              lastName: p.lastName.trim(),
+              email: participantEmail,
+              phone: p.phone || null,
+              jobTitle: p.jobTitle || null,
+            },
+          });
+        }
 
-      const reg = await this.prisma.registration.create({
+        const existingReg = await tx.registration.findFirst({
+          where: {
+            sessionId: sessionRecord.id,
+            participantId: participant.id,
+            status: { not: RegistrationStatus.CANCELLED },
+          },
+        });
+        if (existingReg) {
+          created.push(existingReg);
+          continue;
+        }
+
+        const hasSeat = currentConfirmed < sessionRecord.capacity;
+        if (hasSeat) currentConfirmed++;
+        const regRef = await this.nextCode('REG', () => tx.registration.count(), tx);
+
+        const reg = await tx.registration.create({
+          data: {
+            reference: regRef,
+            sessionId: sessionRecord.id,
+            participantId: participant.id,
+            customerId: oppRecord.customerId,
+            companyId: oppRecord.companyId,
+            leadId: oppRecord.leadId,
+            status: hasSeat ? RegistrationStatus.CONFIRMED : RegistrationStatus.WAITLISTED,
+            confirmedAt: hasSeat ? new Date() : null,
+          },
+          include: { participant: true },
+        });
+        created.push(reg);
+      }
+
+      await tx.opportunity.update({
+        where: { id: oppRecord.id },
         data: {
-          reference: regRef,
-          sessionId: session.id,
-          participantId: participant.id,
-          customerId: opp.customerId,
-          companyId: opp.companyId,
-          leadId: opp.leadId,
-          status: hasSeat ? RegistrationStatus.CONFIRMED : RegistrationStatus.WAITLISTED,
-          confirmedAt: hasSeat ? new Date() : null,
+          status: 'WON',
+          probability: 100,
+          lifecycleStageCode: 'TRAINING_REGISTERED',
+          lastInteractionAt: new Date(),
         },
-        include: { participant: true },
       });
-      createdRegistrations.push(reg);
-    }
 
-    await this.prisma.opportunity.update({
-      where: { id: opp.id },
-      data: {
-        status: 'WON',
-        probability: 100,
-        lifecycleStageCode: 'TRAINING_REGISTERED',
-        lastInteractionAt: new Date(),
-      },
+      await tx.activity.create({
+        data: {
+          type: ActivityType.REGISTRATION_CREATED,
+          summary: `Opportunite ${oppRecord.reference} convertie en ${created.length} inscription(s) sur session ${sessionRecord.reference}`,
+          actorUserId,
+          customerId: oppRecord.customerId,
+          opportunityId: oppRecord.id,
+        },
+      });
+
+      return { opp: oppRecord, session: sessionRecord, createdRegistrations: created };
     });
 
     await this.followUpService.stopActiveFollowUps({
@@ -324,16 +358,6 @@ export class TrainingSalesService {
       stopReason: 'OPPORTUNITY_WON',
       actorUserId,
       recalculateNextActionText: 'Suivre la presence et la certification des participants inscrits',
-    });
-
-    await this.prisma.activity.create({
-      data: {
-        type: ActivityType.REGISTRATION_CREATED,
-        summary: `Opportunite ${opp.reference} convertie en ${createdRegistrations.length} inscription(s) sur session ${session.reference}`,
-        actorUserId,
-        customerId: opp.customerId,
-        opportunityId: opp.id,
-      },
     });
 
     await this.identityService.appendTimelineEvent({

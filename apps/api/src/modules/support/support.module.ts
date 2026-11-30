@@ -28,6 +28,11 @@ import { JwtAuthGuard, PermissionsGuard } from '../../common/guards/rbac.guards'
 import { AiModule, AiOrchestratorService } from '../ai/ai.module';
 import { AutomationsModule, AutomationsService } from '../automations/automations.module';
 import { LifecycleModule, IdentityService } from '../lifecycle/lifecycle.module';
+import {
+  AddTicketMessageDto,
+  CreateSupportTicketDto,
+  UpdateSupportTicketDto,
+} from './dto/support.dto';
 
 @Injectable()
 export class SupportService {
@@ -39,10 +44,7 @@ export class SupportService {
   ) {}
 
   private async nextTicketRef(): Promise<string> {
-    const year = new Date().getFullYear();
-    const count = await this.prisma.supportTicket.count();
-    const rand = Math.floor(100 + Math.random() * 900);
-    return `TKT-${year}-${String(count + 1).padStart(4, '0')}-${rand}`;
+    return this.prisma.nextDocumentReference('TKT', () => this.prisma.supportTicket.count());
   }
 
   private computeSlaHours(priority: PriorityLevel, category: string): number {
@@ -232,6 +234,7 @@ export class SupportService {
         subject: ticket.subject,
         priority,
       },
+      { trustedSystem: true, actorUserId },
     );
 
     return ticket;
@@ -357,15 +360,15 @@ export class SupportController {
   @Post('tickets')
   @RequirePermissions('support:write')
   @ApiOperation({ summary: 'Open B2B support ticket with AI triage, SLA timer, and timeline logging' })
-  createTicket(@Body() body: Record<string, any>, @CurrentUser() user: AuthenticatedUser) {
-    return this.supportService.createTicket(body as any, user.id);
+  createTicket(@Body() body: CreateSupportTicketDto, @CurrentUser() user: AuthenticatedUser) {
+    return this.supportService.createTicket(body, user.id);
   }
 
   @Post('tickets/:id/messages')
   @RequirePermissions('support:write')
   addMessage(
     @Param('id') id: string,
-    @Body() body: { content: string; isInternal?: boolean },
+    @Body() body: AddTicketMessageDto,
     @CurrentUser() user: AuthenticatedUser,
   ) {
     return this.supportService.addTicketMessage(id, body, user);
@@ -375,10 +378,10 @@ export class SupportController {
   @RequirePermissions('support:write')
   updateTicket(
     @Param('id') id: string,
-    @Body() body: Record<string, any>,
+    @Body() body: UpdateSupportTicketDto,
     @CurrentUser() user: AuthenticatedUser,
   ) {
-    return this.supportService.updateTicket(id, body as any, user.id);
+    return this.supportService.updateTicket(id, body, user.id);
   }
 }
 

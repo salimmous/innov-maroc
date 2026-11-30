@@ -33,6 +33,12 @@ import {
   RequirePermissions,
 } from '../../common/decorators/auth.decorators';
 import { JwtAuthGuard, PermissionsGuard } from '../../common/guards/rbac.guards';
+import {
+  CreateContractDto,
+  ListDocumentsQueryDto,
+  UpdateContractStatusDto,
+  UploadDocumentBodyDto,
+} from './dto/documents.dto';
 
 const ALLOWED_MIME_TYPES = new Set([
   'application/pdf',
@@ -44,7 +50,57 @@ const ALLOWED_MIME_TYPES = new Set([
   'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
 ]);
 
+const MIME_TO_EXTENSIONS: Record<string, Set<string>> = {
+  'application/pdf': new Set(['.pdf']),
+  'text/plain': new Set(['.txt', '.log', '.md', '.csv']),
+  'text/csv': new Set(['.csv', '.txt']),
+  'image/png': new Set(['.png']),
+  'image/jpeg': new Set(['.jpg', '.jpeg']),
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': new Set(['.docx']),
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': new Set(['.xlsx']),
+};
+
 const MAX_UPLOAD_BYTES = 15 * 1024 * 1024;
+
+function validateFileMagicBytes(buffer: Buffer, mimetype: string, originalname: string): void {
+  if (!buffer || buffer.length === 0) {
+    throw new BadRequestException('Uploaded file is empty');
+  }
+  const ext = path.extname(originalname || '').toLowerCase();
+  const allowedExts = MIME_TO_EXTENSIONS[mimetype];
+  if (!allowedExts || (ext && !allowedExts.has(ext))) {
+    throw new BadRequestException(`File extension ${ext || '(none)'} does not match MIME type ${mimetype}`);
+  }
+
+  const headHex = buffer.subarray(0, 8).toString('hex').toLowerCase();
+  const headAscii = buffer.subarray(0, 64).toString('utf8').trimStart().toLowerCase();
+
+  // Block dangerous active/executable payloads regardless of claimed extension/MIME
+  if (
+    headHex.startsWith('4d5a') || // PE/MZ
+    headHex.startsWith('7f454c46') || // ELF
+    /^<(?:!doctype|html|script|svg|iframe|object|embed|xml\b)/i.test(headAscii) ||
+    headAscii.startsWith('<?php')
+  ) {
+    throw new BadRequestException('Executable or active markup payloads are forbidden');
+  }
+
+  if (mimetype === 'application/pdf' && !buffer.subarray(0, 5).equals(Buffer.from('%PDF-'))) {
+    throw new BadRequestException('Invalid PDF signature');
+  }
+  if (mimetype === 'image/png' && !headHex.startsWith('89504e470d0a1a0a')) {
+    throw new BadRequestException('Invalid PNG file signature');
+  }
+  if (mimetype === 'image/jpeg' && !headHex.startsWith('ffd8ff')) {
+    throw new BadRequestException('Invalid JPEG file signature');
+  }
+  if (
+    (mimetype.endsWith('.document') || mimetype.endsWith('.sheet')) &&
+    !headHex.startsWith('504b0304')
+  ) {
+    throw new BadRequestException('Invalid Office OOXML ZIP signature');
+  }
+}
 
 @Injectable()
 export class DocumentsService {
@@ -56,10 +112,7 @@ export class DocumentsService {
   }
 
   private async nextCode(prefix: string, countFn: () => Promise<number>): Promise<string> {
-    const year = new Date().getFullYear();
-    const count = await countFn();
-    const rand = Math.floor(100 + Math.random() * 900);
-    return `${prefix}-${year}-${String(count + 1).padStart(4, '0')}-${rand}`;
+    return this.prisma.nextDocumentReference(prefix, countFn);
   }
 
   async listDocuments(
@@ -149,6 +202,7 @@ export class DocumentsService {
     if (file.size > MAX_UPLOAD_BYTES) {
       throw new BadRequestException('File exceeds 15 MB limit');
     }
+    validateFileMagicBytes(file.buffer, file.mimetype, file.originalname);
 
     const sha256Hash = createHash('sha256').update(file.buffer).digest('hex');
     const safeExt = path.extname(file.originalname).replace(/[^a-zA-Z0-9.]/g, '').slice(0, 10);
@@ -246,6 +300,17 @@ export class DocumentsService {
   async softDelete(documentId: string, user: AuthenticatedUser, ipAddress?: string) {
     const doc = await this.prisma.document.findFirst({ where: { id: documentId, deletedAt: null } });
     if (!doc) throw new NotFoundException('Document not found');
+    const isAdmin =
+      user.roles.includes('SUPER_ADMIN') || user.roles.includes('COMPANY_OWNER');
+    if (
+      doc.accessPermission &&
+      !isAdmin &&
+      !user.permissions.includes(doc.accessPermission)
+    ) {
+      throw new ForbiddenException(
+        `Missing required permission ${doc.accessPermission} to delete this document`,
+      );
+    }
     await this.prisma.document.update({
       where: { id: documentId },
       data: { deletedAt: new Date() },
@@ -403,18 +468,18 @@ export class DocumentsController {
 
   @Get()
   @RequirePermissions('documents:read')
-  list(@Query() query: Record<string, any>, @CurrentUser() user: AuthenticatedUser) {
+  list(@Query() query: ListDocumentsQueryDto, @CurrentUser() user: AuthenticatedUser) {
     return this.documentsService.listDocuments(query, user);
   }
 
   @Post('upload')
   @RequirePermissions('documents:write')
   @ApiConsumes('multipart/form-data')
-  @UseInterceptors(FileInterceptor('file'))
-  @ApiOperation({ summary: 'Upload validated file with SHA-256 checksum, versioning, and access log' })
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: MAX_UPLOAD_BYTES } }))
+  @ApiOperation({ summary: 'Upload validated file with SHA-256 checksum, magic-byte verification, versioning, and access log' })
   upload(
     @UploadedFile() file: any,
-    @Body() body: Record<string, any>,
+    @Body() body: UploadDocumentBodyDto,
     @CurrentUser() user: AuthenticatedUser,
     @Req() req: Request,
   ) {
@@ -433,7 +498,7 @@ export class DocumentsController {
   @Post('contracts')
   @RequirePermissions('contracts:write')
   @ApiOperation({ summary: 'Create corporate training, CSF tripartite, or consulting contract' })
-  createContract(@Body() body: Record<string, any>, @CurrentUser() user: AuthenticatedUser) {
+  createContract(@Body() body: CreateContractDto, @CurrentUser() user: AuthenticatedUser) {
     return this.documentsService.createContract(body as any, user);
   }
 
@@ -441,7 +506,7 @@ export class DocumentsController {
   @RequirePermissions('contracts:write')
   updateContract(
     @Param('id') id: string,
-    @Body() body: Record<string, any>,
+    @Body() body: UpdateContractStatusDto,
     @CurrentUser() user: AuthenticatedUser,
   ) {
     return this.documentsService.updateContractStatus(id, body as any, user);
@@ -456,12 +521,21 @@ export class DocumentsController {
     @Res() res: Response,
   ) {
     const { doc, fullPath } = await this.documentsService.resolveDownload(id, user, req.ip);
-    res.setHeader('Content-Type', doc.mimeType);
+    res.setHeader('Content-Type', doc.mimeType || 'application/octet-stream');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader(
       'Content-Disposition',
-      `attachment; filename="${encodeURIComponent(doc.filename)}"`,
+      `attachment; filename="${encodeURIComponent(path.basename(doc.filename))}"`,
     );
-    fs.createReadStream(fullPath).pipe(res);
+    const stream = fs.createReadStream(fullPath);
+    stream.on('error', () => {
+      if (!res.headersSent) {
+        res.status(500).json({ success: false, data: null, error: { code: 'HTTP_500', message: 'Failed to stream file' } });
+      } else {
+        res.destroy();
+      }
+    });
+    stream.pipe(res);
   }
 
   @Delete(':id')

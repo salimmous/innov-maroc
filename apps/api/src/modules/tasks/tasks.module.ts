@@ -2,6 +2,7 @@ import {
   BadRequestException,
   Body,
   Controller,
+  ForbiddenException,
   Get,
   Injectable,
   Module,
@@ -13,6 +14,7 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
+import { Cron, CronExpression } from '@nestjs/schedule';
 import { PriorityLevel, Prisma, TaskStatus, TaskType } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { buildPaginationMeta } from '../../common/dto/pagination.dto';
@@ -22,10 +24,23 @@ import {
   RequirePermissions,
 } from '../../common/decorators/auth.decorators';
 import { JwtAuthGuard, PermissionsGuard } from '../../common/guards/rbac.guards';
+import { CreateTaskDto, ListTasksQueryDto, UpdateTaskStatusDto } from './dto/tasks.dto';
 
 @Injectable()
 export class TasksService {
   constructor(private readonly prisma: PrismaService) {}
+
+  @Cron(CronExpression.EVERY_5_MINUTES)
+  async sweepOverdueTasks(): Promise<void> {
+    await this.prisma.task.updateMany({
+      where: {
+        deletedAt: null,
+        status: { in: [TaskStatus.TODO, TaskStatus.IN_PROGRESS] },
+        dueAt: { lt: new Date() },
+      },
+      data: { status: TaskStatus.OVERDUE },
+    });
+  }
 
   async listTasks(
     query: {
@@ -36,20 +51,12 @@ export class TasksService {
       projectId?: string;
       taskType?: TaskType;
       priority?: PriorityLevel;
+      search?: string;
     },
     user?: AuthenticatedUser,
   ) {
-    const page = Number(query.page || 1);
-    const pageSize = Math.min(100, Number(query.pageSize || 25));
-
-    await this.prisma.task.updateMany({
-      where: {
-        deletedAt: null,
-        status: { in: [TaskStatus.TODO, TaskStatus.IN_PROGRESS] },
-        dueAt: { lt: new Date() },
-      },
-      data: { status: TaskStatus.OVERDUE },
-    });
+    const page = Math.max(1, Number(query.page || 1));
+    const pageSize = Math.min(100, Math.max(1, Number(query.pageSize || 25)));
 
     const isSupervisor =
       !user ||
@@ -59,6 +66,20 @@ export class TasksService {
       user.roles.includes('MANAGER') ||
       user.permissions.includes('team:read');
 
+    const andClauses: Prisma.TaskWhereInput[] = [];
+    if (!isSupervisor && user) {
+      andClauses.push({ OR: [{ assigneeId: user.id }, { creatorId: user.id }] });
+    }
+    if (query.search?.trim()) {
+      const q = query.search.trim();
+      andClauses.push({
+        OR: [
+          { title: { contains: q, mode: 'insensitive' } },
+          { description: { contains: q, mode: 'insensitive' } },
+        ],
+      });
+    }
+
     const where: Prisma.TaskWhereInput = {
       deletedAt: null,
       ...(query.status ? { status: query.status } : {}),
@@ -66,7 +87,7 @@ export class TasksService {
       ...(query.projectId ? { projectId: query.projectId } : {}),
       ...(query.taskType ? { taskType: query.taskType } : {}),
       ...(query.priority ? { priority: query.priority } : {}),
-      ...(!isSupervisor && user ? { OR: [{ assigneeId: user.id }, { creatorId: user.id }] } : {}),
+      ...(andClauses.length > 0 ? { AND: andClauses } : {}),
     };
 
     const [total, items] = await Promise.all([
@@ -113,6 +134,9 @@ export class TasksService {
     }
     const assigneeId = input.assigneeId || creatorId;
     const dueAt = input.dueAt ? new Date(input.dueAt) : new Date(Date.now() + 24 * 3600 * 1000);
+    if (Number.isNaN(dueAt.getTime())) {
+      throw new BadRequestException('Invalid dueAt timestamp');
+    }
 
     const task = await this.prisma.task.create({
       data: {
@@ -154,9 +178,22 @@ export class TasksService {
     return task;
   }
 
-  async updateTaskStatus(taskId: string, status: TaskStatus, actorId: string) {
+  async updateTaskStatus(taskId: string, status: TaskStatus, actor: AuthenticatedUser) {
     const existing = await this.prisma.task.findFirst({ where: { id: taskId, deletedAt: null } });
     if (!existing) throw new NotFoundException('Task not found');
+
+    const isSupervisor =
+      actor.roles.includes('SUPER_ADMIN') ||
+      actor.roles.includes('COMPANY_OWNER') ||
+      actor.roles.includes('MANAGER') ||
+      actor.permissions.includes('team:write');
+    if (
+      !isSupervisor &&
+      existing.assigneeId !== actor.id &&
+      existing.creatorId !== actor.id
+    ) {
+      throw new ForbiddenException('You can only update tasks assigned to or created by you');
+    }
 
     const completedAt = status === TaskStatus.COMPLETED ? new Date() : null;
     const updated = await this.prisma.task.update({
@@ -177,7 +214,7 @@ export class TasksService {
           taskType: existing.taskType,
           priority: existing.priority,
           assigneeId: existing.assigneeId,
-          creatorId: actorId,
+          creatorId: actor.id,
           dueAt: nextDue,
           recurrenceRule: existing.recurrenceRule,
           projectId: existing.projectId,
@@ -193,15 +230,31 @@ export class TasksService {
     return updated;
   }
 
-  async getUnifiedCalendar(from?: string, to?: string) {
+  async getUnifiedCalendar(from?: string, to?: string, user?: AuthenticatedUser) {
     const start = from ? new Date(from) : new Date(Date.now() - 14 * 24 * 3600 * 1000);
     const end = to ? new Date(to) : new Date(Date.now() + 60 * 24 * 3600 * 1000);
+    if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) {
+      throw new BadRequestException('Invalid calendar date range');
+    }
+
+    const isSupervisor =
+      !user ||
+      user.roles.includes('SUPER_ADMIN') ||
+      user.roles.includes('COMPANY_OWNER') ||
+      user.roles.includes('ADMINISTRATOR') ||
+      user.roles.includes('MANAGER') ||
+      user.permissions.includes('team:read');
+    const canSeeAppointments =
+      isSupervisor || Boolean(user?.permissions?.includes('crm:read'));
 
     const [tasks, sessions, appointments] = await Promise.all([
       this.prisma.task.findMany({
         where: {
           deletedAt: null,
           dueAt: { gte: start, lte: end },
+          ...(!isSupervisor && user
+            ? { OR: [{ assigneeId: user.id }, { creatorId: user.id }] }
+            : {}),
         },
         include: { assignee: { select: { id: true, firstName: true, lastName: true } } },
         orderBy: { dueAt: 'asc' },
@@ -215,14 +268,16 @@ export class TasksService {
         include: { programme: { select: { reference: true, title: true } }, location: true },
         orderBy: { startDate: 'asc' },
       }),
-      this.prisma.appointment.findMany({
-        where: {
-          scheduledStartAt: { gte: start, lte: end },
-          status: { not: 'CANCELLED' },
-        },
-        include: { organizer: { select: { firstName: true, lastName: true } } },
-        orderBy: { scheduledStartAt: 'asc' },
-      }),
+      canSeeAppointments
+        ? this.prisma.appointment.findMany({
+            where: {
+              scheduledStartAt: { gte: start, lte: end },
+              status: { not: 'CANCELLED' },
+            },
+            include: { organizer: { select: { firstName: true, lastName: true } } },
+            orderBy: { scheduledStartAt: 'asc' },
+          })
+        : Promise.resolve([]),
     ]);
 
     return {
@@ -271,31 +326,35 @@ export class TasksController {
 
   @Get()
   @RequirePermissions('tasks:read')
-  list(@Query() query: Record<string, any>, @CurrentUser() user: AuthenticatedUser) {
+  list(@Query() query: ListTasksQueryDto, @CurrentUser() user: AuthenticatedUser) {
     return this.tasksService.listTasks(query, user);
   }
 
   @Get('calendar')
   @RequirePermissions('tasks:read')
   @ApiOperation({ summary: 'Unified calendar feed combining tasks, training sessions, and B2B appointments' })
-  calendar(@Query('from') from?: string, @Query('to') to?: string) {
-    return this.tasksService.getUnifiedCalendar(from, to);
+  calendar(
+    @Query('from') from: string | undefined,
+    @Query('to') to: string | undefined,
+    @CurrentUser() user: AuthenticatedUser,
+  ) {
+    return this.tasksService.getUnifiedCalendar(from, to, user);
   }
 
   @Post()
   @RequirePermissions('tasks:write')
-  create(@Body() body: Record<string, any>, @CurrentUser() user: AuthenticatedUser) {
-    return this.tasksService.createTask(body as any, user.id);
+  create(@Body() body: CreateTaskDto, @CurrentUser() user: AuthenticatedUser) {
+    return this.tasksService.createTask(body, user.id);
   }
 
   @Patch(':id/status')
   @RequirePermissions('tasks:write')
   updateStatus(
     @Param('id') id: string,
-    @Body() body: { status: TaskStatus },
+    @Body() body: UpdateTaskStatusDto,
     @CurrentUser() user: AuthenticatedUser,
   ) {
-    return this.tasksService.updateTaskStatus(id, body.status, user.id);
+    return this.tasksService.updateTaskStatus(id, body.status, user);
   }
 }
 

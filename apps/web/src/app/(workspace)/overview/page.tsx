@@ -68,14 +68,22 @@ const DEFAULT_WIDGETS: WidgetPref[] = [
 const WIDGETS_KEY = 'innov_os_overview_widgets_v1';
 
 export default function CeoCommandCenterPage() {
-  const { user } = useAuth();
+  const { user, hasPermission } = useAuth();
   const queryClient = useQueryClient();
+
+  const canReadDashboard = hasPermission('dashboard:read');
+  const canReadComms = hasPermission('communications:read');
+  const canReadCrm = hasPermission('crm:read');
+  const canReadAi = hasPermission('ai_agents:read');
+  const canReadAuto = hasPermission('automations:read');
+  const canManageAuto = hasPermission('automations:manage');
 
   const [dateRange, setDateRange] = useState({ from: '', to: '' });
   const [alertFilter, setAlertFilter] = useState<string>('ALL');
   const [customizeOpen, setCustomizeOpen] = useState(false);
   const [widgets, setWidgets] = useState<WidgetPref[]>(DEFAULT_WIDGETS);
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [busyApprovalId, setBusyApprovalId] = useState<string | null>(null);
 
   useEffect(() => {
     try {
@@ -120,6 +128,7 @@ export default function CeoCommandCenterPage() {
 
   const dashQuery = useQuery({
     queryKey: ['dashboard', dateRange.from, dateRange.to],
+    enabled: Boolean(user && canReadDashboard),
     queryFn: () => {
       const params = new URLSearchParams();
       if (dateRange.from) params.set('from', dateRange.from);
@@ -131,7 +140,20 @@ export default function CeoCommandCenterPage() {
 
   const custOpsQuery = useQuery({
     queryKey: ['customer-operations'],
+    enabled: Boolean(user && canReadDashboard && (canReadComms || canReadCrm)),
     queryFn: () => apiFetch<any>('/reports/customer-operations'),
+  });
+
+  const aiApprovalsQuery = useQuery({
+    queryKey: ['approvals', 'ai'],
+    enabled: Boolean(user && canReadAi),
+    queryFn: () => apiFetch<any[]>('/ai/executions?status=WAITING_APPROVAL'),
+  });
+
+  const autoApprovalsQuery = useQuery({
+    queryKey: ['approvals', 'automations'],
+    enabled: Boolean(user && canReadAuto),
+    queryFn: () => apiFetch<any[]>('/automations/executions'),
   });
 
   const escalateMutation = useMutation({
@@ -154,6 +176,9 @@ export default function CeoCommandCenterPage() {
       queryClient.invalidateQueries({ queryKey: ['dashboard'] });
       queryClient.invalidateQueries({ queryKey: ['notifications'] });
     },
+    onError: (err) => {
+      setFeedback(`Erreur escalade : ${(err as Error).message}`);
+    },
   });
 
   const completeTaskMutation = useMutation({
@@ -166,7 +191,43 @@ export default function CeoCommandCenterPage() {
       setFeedback('Tache marquee comme terminee.');
       queryClient.invalidateQueries({ queryKey: ['dashboard'] });
     },
+    onError: (err) => {
+      setFeedback(`Erreur mise a jour tache : ${(err as Error).message}`);
+    },
   });
+
+  const handleApprovalDecision = async (prefixedId: string, approve: boolean) => {
+    setBusyApprovalId(prefixedId);
+    try {
+      if (prefixedId.startsWith('ai:')) {
+        const execId = prefixedId.slice(3);
+        await apiFetch(`/ai/executions/${execId}/review`, {
+          method: 'POST',
+          body: JSON.stringify({ approve }),
+        });
+      } else if (prefixedId.startsWith('auto:')) {
+        const execId = prefixedId.slice(5);
+        await apiFetch(
+          `/automations/executions/${execId}/${approve ? 'approve' : 'reject'}`,
+          {
+            method: 'POST',
+            body: approve
+              ? undefined
+              : JSON.stringify({ reason: 'Rejete depuis Apercu Executif' }),
+          },
+        );
+      }
+      setFeedback(
+        approve ? 'Demande approuvee et executee.' : 'Demande rejetee et tracee.',
+      );
+      queryClient.invalidateQueries({ queryKey: ['approvals'] });
+      queryClient.invalidateQueries({ queryKey: ['dashboard'] });
+    } catch (err) {
+      setFeedback(`Erreur validation : ${(err as Error).message}`);
+    } finally {
+      setBusyApprovalId(null);
+    }
+  };
 
   const data = dashQuery.data?.data;
   const custOps = custOpsQuery.data?.data;
@@ -231,25 +292,54 @@ export default function CeoCommandCenterPage() {
       subtitle: string;
       category: string;
       href: string;
+      actionable?: boolean;
     }> = [];
-    alerts
-      .filter((a) => ['AI_GOVERNANCE', 'QUOTATION', 'FINANCE'].includes(a.category))
-      .slice(0, 5)
-      .forEach((a) =>
-        items.push({
-          id: a.id,
-          title: a.title,
-          subtitle: a.detail,
-          category: a.category === 'AI_GOVERNANCE' ? 'IA' : a.category === 'FINANCE' ? 'Finance' : 'Devis',
-          href: a.href || '/ai-agents?tab=executions',
-        }),
-      );
+    const aiExecs: any[] = aiApprovalsQuery.data?.data || [];
+    for (const ex of aiExecs.slice(0, 4)) {
+      items.push({
+        id: `ai:${ex.id}`,
+        title: ex.agent?.name || ex.agentSlug || 'Execution IA en attente',
+        subtitle: ex.inputSummary || ex.taskType || 'Validation requise',
+        category: 'IA',
+        href: '/ai-agents?tab=executions',
+        actionable: true,
+      });
+    }
+    const autoExecs: any[] = (autoApprovalsQuery.data?.data || []).filter(
+      (ex: any) => ex.status === 'WAITING_APPROVAL',
+    );
+    for (const ex of autoExecs.slice(0, 4)) {
+      items.push({
+        id: `auto:${ex.id}`,
+        title: ex.workflow?.name || 'Workflow automatise en attente',
+        subtitle: ex.triggerEvent || 'Validation humaine requise',
+        category: 'Automation',
+        href: '/automations',
+        actionable: canManageAuto,
+      });
+    }
+    if (items.length === 0) {
+      alerts
+        .filter((a) => ['AI_GOVERNANCE', 'QUOTATION', 'FINANCE'].includes(a.category))
+        .slice(0, 5)
+        .forEach((a) =>
+          items.push({
+            id: a.id,
+            title: a.title,
+            subtitle: a.detail,
+            category: a.category === 'AI_GOVERNANCE' ? 'IA' : a.category === 'FINANCE' ? 'Finance' : 'Devis',
+            href: a.href || '/ai-agents?tab=executions',
+            actionable: false,
+          }),
+        );
+    }
     return items;
-  }, [alerts]);
+  }, [aiApprovalsQuery.data, autoApprovalsQuery.data, alerts, canManageAuto]);
 
   const activeOppsCount =
     (data?.performance?.salesPipeline?.stages || []).reduce(
-      (sum: number, s: any) => sum + Number(s.count || 0),
+      (sum: number, s: any) =>
+        sum + Number(s._count?.opportunities ?? s._count?.leads ?? s.count ?? 0),
       0,
     ) ||
     data?.performance?.salesPipeline?.likelyOpportunities?.length ||
@@ -357,27 +447,31 @@ export default function CeoCommandCenterPage() {
                 icon={<Briefcase className="h-3.5 w-3.5" />}
                 href="/crm?tab=opportunities"
               />
-              <KPIWidget
-                label="Revenue (Mensuel)"
-                value={formatMad(data.overview?.monthlyRevenueMad ?? 0)}
-                subtext={`Cumul: ${formatMad(data.overview?.totalRevenueMad ?? 0)}`}
-                tone="success"
-                icon={<TrendingUp className="h-3.5 w-3.5" />}
-                href="/sales?tab=overview"
-              />
-              <KPIWidget
-                label="Outstanding Payments"
-                value={formatMad(data.overview?.outstandingPaymentsMad ?? 0)}
-                comparison={
-                  (data.finance?.overdueInvoicesCount ?? 0) > 0
-                    ? `${data.finance.overdueInvoicesCount} retard`
-                    : 'A jour'
-                }
-                trend={(data.finance?.overdueInvoicesCount ?? 0) > 0 ? 'down' : 'flat'}
-                subtext="Solde factures ouvertes"
-                icon={<CreditCard className="h-3.5 w-3.5" />}
-                href="/sales?tab=invoices"
-              />
+              {data.finance !== null && (
+                <>
+                  <KPIWidget
+                    label="Revenue (Mensuel)"
+                    value={formatMad(data.overview?.monthlyRevenueMad ?? 0)}
+                    subtext={`Cumul: ${formatMad(data.overview?.totalRevenueMad ?? 0)}`}
+                    tone="success"
+                    icon={<TrendingUp className="h-3.5 w-3.5" />}
+                    href="/sales?tab=overview"
+                  />
+                  <KPIWidget
+                    label="Outstanding Payments"
+                    value={formatMad(data.overview?.outstandingPaymentsMad ?? 0)}
+                    comparison={
+                      (data.finance?.overdueInvoicesCount ?? 0) > 0
+                        ? `${data.finance.overdueInvoicesCount} retard`
+                        : 'A jour'
+                    }
+                    trend={(data.finance?.overdueInvoicesCount ?? 0) > 0 ? 'down' : 'flat'}
+                    subtext="Solde factures ouvertes"
+                    icon={<CreditCard className="h-3.5 w-3.5" />}
+                    href="/sales?tab=invoices"
+                  />
+                </>
+              )}
               <KPIWidget
                 label="Training Sessions"
                 value={data.kpis?.upcomingTrainingSessions ?? 0}
@@ -548,11 +642,14 @@ export default function CeoCommandCenterPage() {
                                     {st.stageName || st.name}
                                   </p>
                                   <p className="text-[11px] text-muted tabular-nums">
-                                    {st.count} opportunite(s)
+                                    {st._count?.opportunities ?? st.count ?? 0} opportunite(s) |{' '}
+                                    {st._count?.leads ?? 0} lead(s)
                                   </p>
                                 </div>
                                 <span className="font-semibold text-ink tabular-nums shrink-0">
-                                  {formatMad(st.totalAmountMad ?? st.valueMad ?? 0)}
+                                  {(st.totalAmountMad ?? st.valueMad) != null
+                                    ? formatMad(st.totalAmountMad ?? st.valueMad)
+                                    : `${st.probability ?? 0}%`}
                                 </span>
                               </div>
                             ))}
@@ -690,6 +787,25 @@ export default function CeoCommandCenterPage() {
                 <ApprovalPanel
                   title="Approbations en attente"
                   items={pendingApprovals}
+                  busyId={busyApprovalId}
+                  onApprove={
+                    pendingApprovals.some((p) => p.actionable)
+                      ? (id) => {
+                          if (id.startsWith('ai:') || id.startsWith('auto:')) {
+                            handleApprovalDecision(id, true);
+                          }
+                        }
+                      : undefined
+                  }
+                  onReject={
+                    pendingApprovals.some((p) => p.actionable)
+                      ? (id) => {
+                          if (id.startsWith('ai:') || id.startsWith('auto:')) {
+                            handleApprovalDecision(id, false);
+                          }
+                        }
+                      : undefined
+                  }
                   emptyText="Aucune approbation IA, devis ou facture en attente."
                 />
               </div>
@@ -972,7 +1088,7 @@ export default function CeoCommandCenterPage() {
                                 <div className="flex items-center justify-between gap-2">
                                   <StatusBadge
                                     tone="info"
-                                    label={ev.type || 'Session'}
+                                    label={ev.labelType || ev.eventType || ev.type || 'Session'}
                                     dot={false}
                                   />
                                   <span className="text-[11px] text-muted tabular-nums">
@@ -1005,9 +1121,14 @@ export default function CeoCommandCenterPage() {
                         description: act.details || act.description,
                         category: act.type,
                         tone: 'neutral' as const,
-                        actor: act.employeeName || act.actorName,
-                        timestamp: act.createdAt
-                          ? new Date(act.createdAt).toLocaleString('fr-MA', {
+                        actor:
+                          act.employeeName ||
+                          act.actorName ||
+                          (act.actorUser
+                            ? `${act.actorUser.firstName || ''} ${act.actorUser.lastName || ''}`.trim()
+                            : undefined),
+                        timestamp: act.occurredAt || act.createdAt
+                          ? new Date(act.occurredAt || act.createdAt).toLocaleString('fr-MA', {
                               day: '2-digit',
                               month: 'short',
                               hour: '2-digit',
@@ -1083,7 +1204,7 @@ export default function CeoCommandCenterPage() {
                                       {emp.name}
                                     </p>
                                     <p className="text-[11px] text-muted truncate">
-                                      {emp.department || emp.role || 'Collaborateur'}
+                                      {emp.department || emp.jobPosition || emp.roleCode || emp.role || 'Collaborateur'}
                                     </p>
                                   </div>
                                 </div>
@@ -1092,7 +1213,7 @@ export default function CeoCommandCenterPage() {
                                     {emp.openTasks ?? emp.activeTasks ?? 0} tache(s)
                                   </p>
                                   <p className="text-muted">
-                                    {emp.leadsHandled ?? emp.leadsCount ?? 0} lead(s)
+                                    {emp.assignedLeads ?? emp.leadsHandled ?? emp.leadsCount ?? 0} lead(s)
                                   </p>
                                 </div>
                               </div>

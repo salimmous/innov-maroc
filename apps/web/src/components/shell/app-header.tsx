@@ -30,6 +30,7 @@ export function AppHeader({
   onOpenAiDrawer,
   unreadNotifs,
   user,
+  hasPermission,
   onLogout,
 }: {
   breadcrumbs: BreadcrumbItem[];
@@ -41,10 +42,14 @@ export function AppHeader({
   onOpenAiDrawer: () => void;
   unreadNotifs: number;
   user: { firstName: string; lastName: string; email: string; roles: string[] };
+  hasPermission: (perm: string) => boolean;
   onLogout: () => void;
 }) {
   const createPopoverId = `create-${useId().replace(/:/g, '')}`;
   const profilePopoverId = `profile-${useId().replace(/:/g, '')}`;
+  const visibleQuickActions = QUICK_CREATE_ACTIONS.filter(
+    (action) => !action.permission || hasPermission(action.permission),
+  );
 
   return (
     <header className="sticky top-0 z-20 h-14 border-b border-edge bg-surface/95 backdrop-blur-sm px-3 sm:px-5 flex items-center justify-between gap-3">
@@ -98,35 +103,37 @@ export function AppHeader({
         </button>
 
         {/* Quick Create Popover */}
-        <div>
-          <button
-            type="button"
-            popoverTarget={createPopoverId}
-            className="inline-flex items-center gap-1.5 rounded-control bg-brand hover:bg-brand-hover px-2.5 sm:px-3 py-1.5 min-h-[34px] text-xs font-medium text-white transition-colors"
-          >
-            <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-            <span className="hidden sm:inline">Creer</span>
-          </button>
-          <div
-            id={createPopoverId}
-            {...({ popover: 'auto' } as any)}
-            className="anchored-panel space-y-0.5"
-          >
-            <p className="px-2.5 py-1 text-[11px] font-semibold text-subtle border-b border-edge mb-1">
-              Creation rapide
-            </p>
-            {QUICK_CREATE_ACTIONS.map((action) => (
-              <Link
-                key={action.label}
-                href={action.href}
-                className="flex items-center justify-between gap-3 rounded-tag px-2.5 py-1.5 text-xs text-ink hover:bg-canvas transition-colors"
-              >
-                <span className="font-medium">{action.label}</span>
-                <span className="text-[10.5px] text-subtle">{action.category}</span>
-              </Link>
-            ))}
+        {visibleQuickActions.length > 0 && (
+          <div>
+            <button
+              type="button"
+              popoverTarget={createPopoverId}
+              className="inline-flex items-center gap-1.5 rounded-control bg-brand hover:bg-brand-hover px-2.5 sm:px-3 py-1.5 min-h-[34px] text-xs font-medium text-white transition-colors"
+            >
+              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+              <span className="hidden sm:inline">Creer</span>
+            </button>
+            <div
+              id={createPopoverId}
+              {...({ popover: 'auto' } as any)}
+              className="anchored-panel space-y-0.5"
+            >
+              <p className="px-2.5 py-1 text-[11px] font-semibold text-subtle border-b border-edge mb-1">
+                Creation rapide
+              </p>
+              {visibleQuickActions.map((action) => (
+                <Link
+                  key={action.label}
+                  href={action.href}
+                  className="flex items-center justify-between gap-3 rounded-tag px-2.5 py-1.5 text-xs text-ink hover:bg-canvas transition-colors"
+                >
+                  <span className="font-medium">{action.label}</span>
+                  <span className="text-[10.5px] text-subtle">{action.category}</span>
+                </Link>
+              ))}
+            </div>
           </div>
-        </div>
+        )}
 
         {/* Notifications */}
         <button

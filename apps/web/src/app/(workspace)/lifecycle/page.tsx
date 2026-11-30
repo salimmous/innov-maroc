@@ -14,6 +14,7 @@ import {
   StatusTag,
   formatMad,
 } from '@/components/ui/primitives';
+import { ConfirmDialog } from '@/components/ui/overlays';
 
 type LifecycleTab =
   | 'identities'
@@ -44,6 +45,11 @@ export default function AutonomousLifecycleHubPage() {
     paramTab && VALID_TABS.includes(paramTab) ? paramTab : 'identities',
   );
   const [statusFeedback, setStatusFeedback] = useState<string | null>(null);
+  const [confirmMerge, setConfirmMerge] = useState<{
+    primaryId: string;
+    secondaryId: string;
+    reason?: string;
+  } | null>(null);
 
   useEffect(() => {
     if (paramTab && VALID_TABS.includes(paramTab) && paramTab !== tab) {
@@ -295,9 +301,15 @@ export default function AutonomousLifecycleHubPage() {
 
   const optOutMutation = useMutation({
     mutationFn: () =>
-      apiFetch('/lifecycle/suppression/opt-out', {
+      apiFetch('/lifecycle/suppression/staff-opt-out', {
         method: 'POST',
-        body: JSON.stringify(optOutForm),
+        body: JSON.stringify({
+          email: optOutForm.email,
+          scope: optOutForm.scope,
+          reason:
+            (optOutForm as { reason?: string }).reason?.trim() ||
+            'Suppression Loi 09-08 appliquee par equipe CRM',
+        }),
       }),
     onSuccess: () => {
       setOptOutOpen(false);
@@ -305,6 +317,9 @@ export default function AutonomousLifecycleHubPage() {
         'Suppression enregistree (campagnes futures exclues ; communications transactionnelles gouvernees separement).',
       );
       queryClient.invalidateQueries({ queryKey: ['lifecycle-identities'] });
+    },
+    onError: (err: Error) => {
+      setStatusFeedback(`Erreur suppression : ${err.message}`);
     },
   });
 
@@ -628,9 +643,10 @@ export default function AutonomousLifecycleHubPage() {
                         <button
                           type="button"
                           onClick={() =>
-                            mergeIdentitiesMutation.mutate({
+                            setConfirmMerge({
                               primaryId: d.targetIdentityId,
                               secondaryId: d.sourceIdentityId,
+                              reason: d.matchReason,
                             })
                           }
                           className="rounded-control bg-brand px-2.5 py-1 text-xs font-semibold text-brand-ink"
@@ -1447,6 +1463,24 @@ export default function AutonomousLifecycleHubPage() {
           </button>
         </form>
       </ModalDialog>
+
+      <ConfirmDialog
+        open={Boolean(confirmMerge)}
+        onClose={() => setConfirmMerge(null)}
+        title="Fusionner ces deux identites Customer 360 ?"
+        description={`Cette fusion consolide de maniere irreversible l'historique et les points d'identite (${confirmMerge?.reason || 'doublon detecte'}).`}
+        confirmLabel="Confirmer la fusion"
+        destructive
+        busy={mergeIdentitiesMutation.isPending}
+        onConfirm={() => {
+          if (!confirmMerge) return;
+          mergeIdentitiesMutation.mutate({
+            primaryId: confirmMerge.primaryId,
+            secondaryId: confirmMerge.secondaryId,
+          });
+          setConfirmMerge(null);
+        }}
+      />
     </div>
   );
 }

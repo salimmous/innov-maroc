@@ -8,9 +8,12 @@ import {
   Injectable,
   Logger,
   Module,
+  Optional,
   Param,
   Post,
   Query,
+  RawBodyRequest,
+  Req,
   Res,
   UnauthorizedException,
   UseGuards,
@@ -21,20 +24,32 @@ import {
   AutomationTriggerType,
   IntegrationConnectionState,
   MessageDirection,
+  WhatsappDeliveryStatus,
 } from '@prisma/client';
-import { Response } from 'express';
+import { Request, Response } from 'express';
+import { randomBytes } from 'node:crypto';
 import * as nodemailer from 'nodemailer';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { CryptoService } from '../../common/crypto/crypto.service';
 import {
+  AuthenticatedUser,
+  CurrentUser,
   Public,
   RequirePermissions,
 } from '../../common/decorators/auth.decorators';
 import { JwtAuthGuard, PermissionsGuard } from '../../common/guards/rbac.guards';
 import { CrmModule, CrmService } from '../crm/crm.module';
 import { AutomationsModule, AutomationsService } from '../automations/automations.module';
+import { CommunicationsModule, CommunicationsService } from '../communications/communications.module';
 import { LifecycleModule, AcquisitionService } from '../lifecycle/lifecycle.module';
 import { OutboxService } from '../jobs/jobs.module';
+import {
+  ConfigureAdapterDto,
+  EnqueueOutboxDto,
+  FacebookLeadWebhookDto,
+  SignedInboundWebhookDto,
+  WebsiteWebhookDto,
+} from './dto/integrations.dto';
 
 export interface IntegrationAdapter {
   readonly adapterKey: string;
@@ -58,6 +73,96 @@ export class MicrosoftGraphAdapter implements IntegrationAdapter {
     }
     const scopes = encodeURIComponent('offline_access User.Read Mail.ReadWrite Mail.Send');
     return `https://login.microsoftonline.com/${tenant}/oauth2/v2.0/authorize?client_id=${encodeURIComponent(clientId)}&response_type=code&redirect_uri=${encodeURIComponent(redirectUri)}&response_mode=query&scope=${scopes}&state=${encodeURIComponent(state)}`;
+  }
+
+  async exchangeAuthorizationCode(code: string): Promise<{
+    accessToken: string;
+    refreshToken: string | null;
+    expiresAt: Date;
+    tenantId: string;
+  }> {
+    const clientId = this.config.get<string>('MS_GRAPH_CLIENT_ID');
+    const clientSecret = this.config.get<string>('MS_GRAPH_CLIENT_SECRET');
+    const redirectUri = this.config.get<string>('MS_GRAPH_REDIRECT_URI');
+    const tenant = this.config.get<string>('MS_GRAPH_TENANT_ID') || 'common';
+    if (!clientId || !clientSecret || !redirectUri) {
+      throw new BadRequestException('Microsoft Graph OAuth 2.0 credentials are incomplete');
+    }
+
+    const params = new URLSearchParams({
+      client_id: clientId,
+      client_secret: clientSecret,
+      code,
+      redirect_uri: redirectUri,
+      grant_type: 'authorization_code',
+      scope: 'offline_access User.Read Mail.ReadWrite Mail.Send',
+    });
+
+    const resp = await fetch(
+      `https://login.microsoftonline.com/${tenant}/oauth2/v2.0/token`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: params.toString(),
+      },
+    );
+    const data: any = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data?.access_token) {
+      throw new BadRequestException(
+        `Microsoft Graph OAuth exchange failed: ${data?.error_description || data?.error || resp.status}`,
+      );
+    }
+
+    const expiresInSec = Number(data.expires_in || 3600);
+    return {
+      accessToken: String(data.access_token),
+      refreshToken: data.refresh_token ? String(data.refresh_token) : null,
+      expiresAt: new Date(Date.now() + expiresInSec * 1000),
+      tenantId: tenant,
+    };
+  }
+
+  async refreshOAuthToken(refreshToken: string): Promise<{
+    accessToken: string;
+    refreshToken: string | null;
+    expiresAt: Date;
+  }> {
+    const clientId = this.config.get<string>('MS_GRAPH_CLIENT_ID');
+    const clientSecret = this.config.get<string>('MS_GRAPH_CLIENT_SECRET');
+    const tenant = this.config.get<string>('MS_GRAPH_TENANT_ID') || 'common';
+    if (!clientId || !clientSecret) {
+      throw new BadRequestException('MS_GRAPH_CLIENT_ID and MS_GRAPH_CLIENT_SECRET required');
+    }
+
+    const params = new URLSearchParams({
+      client_id: clientId,
+      client_secret: clientSecret,
+      refresh_token: refreshToken,
+      grant_type: 'refresh_token',
+      scope: 'offline_access User.Read Mail.ReadWrite Mail.Send',
+    });
+
+    const resp = await fetch(
+      `https://login.microsoftonline.com/${tenant}/oauth2/v2.0/token`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: params.toString(),
+      },
+    );
+    const data: any = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data?.access_token) {
+      throw new UnauthorizedException(
+        `Microsoft Graph token refresh failed: ${data?.error_description || data?.error || resp.status}`,
+      );
+    }
+
+    const expiresInSec = Number(data.expires_in || 3600);
+    return {
+      accessToken: String(data.access_token),
+      refreshToken: data.refresh_token ? String(data.refresh_token) : null,
+      expiresAt: new Date(Date.now() + expiresInSec * 1000),
+    };
   }
 
   async checkStatus(): Promise<{ state: IntegrationConnectionState; details: string }> {
@@ -217,23 +322,18 @@ export class PaymentProviderAdapter implements IntegrationAdapter {
 }
 
 @Injectable()
-export class N8nAutomationAdapter implements IntegrationAdapter {
-  readonly adapterKey = 'N8N_AUTOMATION';
+export class NativeAutomationAdapter implements IntegrationAdapter {
+  readonly adapterKey = 'NATIVE_AUTOMATION';
 
   constructor(private readonly config: ConfigService) {}
 
   async checkStatus(): Promise<{ state: IntegrationConnectionState; details: string }> {
-    const baseUrl = this.config.get<string>('N8N_WEBHOOK_BASE_URL')?.trim();
-    const secret = this.config.get<string>('N8N_WEBHOOK_SECRET')?.trim();
-    if (!baseUrl || !secret) {
-      return {
-        state: IntegrationConnectionState.CONFIGURATION_INCOMPLETE,
-        details: 'Missing N8N_WEBHOOK_BASE_URL or N8N_WEBHOOK_SECRET environment variables',
-      };
-    }
+    const externalUrl = this.config.get<string>('OUTBOUND_WEBHOOK_BASE_URL')?.trim();
     return {
       state: IntegrationConnectionState.CONNECTED,
-      details: `n8n webhook orchestrator configured (${baseUrl}) with HMAC-SHA256 signing`,
+      details: externalUrl
+        ? `Native workflow engine + transactional outbox active (external signed webhook -> ${externalUrl})`
+        : 'Native workflow engine + transactional outbox active (in-process event bus & durable retries)',
     };
   }
 }
@@ -242,6 +342,8 @@ export class N8nAutomationAdapter implements IntegrationAdapter {
 export class IntegrationsService {
   private readonly logger = new Logger(IntegrationsService.name);
   private readonly adapters: Map<string, IntegrationAdapter>;
+  private readonly ephemeralStateSecret = randomBytes(32).toString('hex');
+  private readonly consumedOAuthNonces = new Map<string, number>();
 
   constructor(
     private readonly prisma: PrismaService,
@@ -256,7 +358,8 @@ export class IntegrationsService {
     website: WebsiteWebhookAdapter,
     email: EmailDeliveryAdapter,
     payment: PaymentProviderAdapter,
-    n8n: N8nAutomationAdapter,
+    nativeAutomation: NativeAutomationAdapter,
+    @Optional() private readonly communications?: CommunicationsService,
   ) {
     this.adapters = new Map<string, IntegrationAdapter>([
       [msGraph.adapterKey, msGraph],
@@ -265,25 +368,54 @@ export class IntegrationsService {
       [website.adapterKey, website],
       [email.adapterKey, email],
       [payment.adapterKey, payment],
-      [n8n.adapterKey, n8n],
+      [nativeAutomation.adapterKey, nativeAutomation],
     ]);
   }
 
-  async ensureN8nAccountExists() {
+  private getOAuthStateSecret(): string {
+    const secret =
+      this.config.get<string>('MS_GRAPH_OAUTH_STATE_SECRET')?.trim() ||
+      this.config.get<string>('JWT_ACCESS_SECRET')?.trim();
+    if (!secret) {
+      if (process.env.NODE_ENV === 'production') {
+        throw new UnauthorizedException('JWT_ACCESS_SECRET or MS_GRAPH_OAUTH_STATE_SECRET required');
+      }
+      return this.ephemeralStateSecret;
+    }
+    return secret;
+  }
+
+  verifyChallengeToken(token: string | undefined, expected: string | undefined): boolean {
+    if (!token || !expected) return false;
+    return this.crypto.safeCompare(token, expected);
+  }
+
+  sha256Payload(raw: string): string {
+    return this.crypto.sha256(raw);
+  }
+
+  async ensureNativeAccountExists() {
     await this.prisma.integrationAccount.upsert({
-      where: { adapterKey: 'N8N_AUTOMATION' },
-      update: {},
-      create: {
-        adapterKey: 'N8N_AUTOMATION',
-        displayName: 'n8n External Workflow Orchestrator',
-        connectionState: IntegrationConnectionState.CONFIGURATION_INCOMPLETE,
+      where: { adapterKey: 'NATIVE_AUTOMATION' },
+      update: {
+        displayName: 'Native Workflow & Automation Engine',
+        connectionState: IntegrationConnectionState.CONNECTED,
       },
+      create: {
+        adapterKey: 'NATIVE_AUTOMATION',
+        displayName: 'Native Workflow & Automation Engine',
+        connectionState: IntegrationConnectionState.CONNECTED,
+      },
+    });
+    await this.prisma.integrationAccount.deleteMany({
+      where: { adapterKey: 'N8N_AUTOMATION', events: { none: {} } },
     });
   }
 
   async listIntegrationsWithLiveCheck() {
-    await this.ensureN8nAccountExists();
+    await this.ensureNativeAccountExists();
     const accounts = await this.prisma.integrationAccount.findMany({
+      where: { adapterKey: { not: 'N8N_AUTOMATION' } },
       include: {
         _count: { select: { events: true } },
       },
@@ -305,10 +437,19 @@ export class IntegrationsService {
           },
           include: { _count: { select: { events: true } } },
         });
-        updated.push({ ...saved, statusDetails: probe.details });
+        updated.push({
+          ...saved,
+          encryptedCredentialsText: undefined,
+          webhookSecretHash: undefined,
+          hasStoredCredentials: Boolean(saved.encryptedCredentialsText),
+          statusDetails: probe.details,
+        });
       } else {
         updated.push({
           ...acc,
+          encryptedCredentialsText: undefined,
+          webhookSecretHash: undefined,
+          hasStoredCredentials: Boolean(acc.encryptedCredentialsText),
           statusDetails: acc.lastErrorMessage || 'Configured in encrypted vault',
         });
       }
@@ -325,19 +466,44 @@ export class IntegrationsService {
       webhookSecret?: string;
       disconnect?: boolean;
     },
+    actorUserId?: string,
   ) {
     const account = await this.prisma.integrationAccount.findUnique({ where: { adapterKey } });
     if (!account) throw new BadRequestException(`Unknown adapter: ${adapterKey}`);
 
+    const safeSelect = {
+      id: true,
+      adapterKey: true,
+      displayName: true,
+      connectionState: true,
+      configPublicJson: true,
+      lastCheckedAt: true,
+      lastErrorMessage: true,
+      updatedAt: true,
+    };
+
     if (body.disconnect) {
-      return this.prisma.integrationAccount.update({
+      const disconnected = await this.prisma.integrationAccount.update({
         where: { adapterKey },
         data: {
           connectionState: IntegrationConnectionState.DISCONNECTED,
           encryptedCredentialsText: null,
           lastCheckedAt: new Date(),
         },
+        select: safeSelect,
       });
+      await this.prisma.auditLog
+        .create({
+          data: {
+            actorUserId: actorUserId || null,
+            action: 'INTEGRATION_ADAPTER_DISCONNECTED',
+            entityType: 'IntegrationAccount',
+            entityId: disconnected.id,
+            afterJson: { adapterKey } as any,
+          },
+        })
+        .catch(() => null);
+      return { ...disconnected, hasStoredCredentials: false };
     }
 
     const encrypted = body.credentials
@@ -348,7 +514,7 @@ export class IntegrationsService {
       : account.webhookSecretHash;
 
     const hasCredentials = Boolean(encrypted);
-    return this.prisma.integrationAccount.update({
+    const saved = await this.prisma.integrationAccount.update({
       where: { adapterKey },
       data: {
         configPublicJson: (body.publicConfig ?? account.configPublicJson) as any,
@@ -359,7 +525,20 @@ export class IntegrationsService {
           : IntegrationConnectionState.CONFIGURATION_INCOMPLETE,
         lastCheckedAt: new Date(),
       },
+      select: safeSelect,
     });
+    await this.prisma.auditLog
+      .create({
+        data: {
+          actorUserId: actorUserId || null,
+          action: 'INTEGRATION_ADAPTER_CONFIGURED',
+          entityType: 'IntegrationAccount',
+          entityId: saved.id,
+          afterJson: { adapterKey, hasStoredCredentials: hasCredentials } as any,
+        },
+      })
+      .catch(() => null);
+    return { ...saved, hasStoredCredentials: hasCredentials };
   }
 
   async recordIdempotentEvent(opts: {
@@ -385,19 +564,33 @@ export class IntegrationsService {
       return { duplicate: true, event: existing };
     }
 
-    const event = await this.prisma.integrationEvent.create({
-      data: {
-        integrationAccountId: account.id,
-        adapterKey: opts.adapterKey,
-        externalEventId: opts.externalEventId,
-        direction: MessageDirection.INBOUND,
-        eventType: opts.eventType,
-        payloadJson: opts.payload as any,
-        status: 'RECEIVED',
-      },
-    });
-
-    return { duplicate: false, event };
+    try {
+      const event = await this.prisma.integrationEvent.create({
+        data: {
+          integrationAccountId: account.id,
+          adapterKey: opts.adapterKey,
+          externalEventId: opts.externalEventId,
+          direction: MessageDirection.INBOUND,
+          eventType: opts.eventType,
+          payloadJson: opts.payload as any,
+          status: 'RECEIVED',
+        },
+      });
+      return { duplicate: false, event };
+    } catch (err) {
+      if ((err as { code?: string })?.code === 'P2002') {
+        const raced = await this.prisma.integrationEvent.findUnique({
+          where: {
+            adapterKey_externalEventId: {
+              adapterKey: opts.adapterKey,
+              externalEventId: opts.externalEventId,
+            },
+          },
+        });
+        if (raced) return { duplicate: true, event: raced };
+      }
+      throw err;
+    }
   }
 
   async handleWebsiteFormWebhook(
@@ -416,13 +609,15 @@ export class IntegrationsService {
       csfInterest?: boolean;
       message?: string;
     },
+    rawBody?: string,
   ) {
     const secret = this.config.get<string>('WEBSITE_WEBHOOK_SECRET');
     if (!secret) {
       throw new BadRequestException('WEBSITE_WEBHOOK_SECRET is not configured');
     }
 
-    const expectedSig = this.crypto.hmacSha256Hex(secret, JSON.stringify(payload));
+    const signedData = rawBody && rawBody.length > 0 ? rawBody : JSON.stringify(payload);
+    const expectedSig = this.crypto.hmacSha256Hex(secret, signedData);
     if (!signatureHeader || !this.crypto.safeCompare(signatureHeader, expectedSig)) {
       throw new UnauthorizedException('Invalid website webhook HMAC signature');
     }
@@ -472,19 +667,26 @@ export class IntegrationsService {
       externalSubmissionId: payload.submissionId,
     });
 
+    const leadEventPayload = {
+      leadId: lead.id,
+      reference: lead.reference,
+      fullName: lead.fullName,
+      email: lead.email,
+      phone: lead.phone,
+      companyName: lead.companyName,
+      participantCount: lead.participantCount,
+      summaryNotes: lead.summaryNotes,
+      source: 'WEBSITE',
+      isDuplicate: existingDupes.length > 0,
+      eventKey: payload.submissionId,
+      correlationId: payload.submissionId,
+    };
+
     await this.automations.triggerEvent(
       AutomationTriggerType.NEW_WEBSITE_LEAD,
       payload.submissionId,
-      {
-        leadId: lead.id,
-        fullName: lead.fullName,
-        email: lead.email,
-        phone: lead.phone,
-        companyName: lead.companyName,
-        participantCount: lead.participantCount,
-        summaryNotes: lead.summaryNotes,
-        isDuplicate: existingDupes.length > 0,
-      },
+      leadEventPayload,
+      { trustedSystem: true, correlationId: payload.submissionId },
     );
 
     await this.prisma.integrationEvent.update({
@@ -497,21 +699,20 @@ export class IntegrationsService {
       aggregateId: lead.id,
       eventType: 'LEAD_CREATED',
       idempotencyKey: `lead-created:${payload.submissionId}`,
-      destination: 'N8N_AUTOMATION',
-      payload: {
-        leadId: lead.id,
-        reference: lead.reference,
-        fullName: lead.fullName,
-        source: 'WEBSITE',
-      },
+      destination: 'NATIVE_AUTOMATION',
+      payload: leadEventPayload,
     });
 
     return { deduplicated: false, leadId: lead.id, reference: lead.reference };
   }
 
   verifyWhatsappSignature(signatureHeader: string | undefined, rawBody: string): void {
-    const appSecret = this.config.get<string>('META_APP_SECRET')?.trim();
-    if (!appSecret) return;
+    const appSecret =
+      this.config.get<string>('WHATSAPP_APP_SECRET')?.trim() ||
+      this.config.get<string>('META_APP_SECRET')?.trim();
+    if (!appSecret) {
+      throw new UnauthorizedException('WHATSAPP_APP_SECRET or META_APP_SECRET is not configured');
+    }
     if (!signatureHeader || !signatureHeader.startsWith('sha256=')) {
       throw new UnauthorizedException('Missing x-hub-signature-256 HMAC header');
     }
@@ -524,13 +725,15 @@ export class IntegrationsService {
 
   verifyGraphClientState(clientState: string | undefined): void {
     const expected = this.config.get<string>('MS_GRAPH_WEBHOOK_CLIENT_STATE')?.trim();
-    if (!expected) return;
+    if (!expected) {
+      throw new UnauthorizedException('MS_GRAPH_WEBHOOK_CLIENT_STATE is not configured');
+    }
     if (!clientState || !this.crypto.safeCompare(clientState, expected)) {
       throw new UnauthorizedException('Invalid Microsoft Graph subscription clientState');
     }
   }
 
-  async handleN8nInboundWebhook(
+  async handleSignedInboundWebhook(
     signatureHeader: string | undefined,
     payload: {
       eventId: string;
@@ -538,22 +741,26 @@ export class IntegrationsService {
       actionType: string;
       data?: Record<string, any>;
     },
+    rawBody?: string,
   ) {
-    const secret = this.config.get<string>('N8N_WEBHOOK_SECRET')?.trim();
+    const secret =
+      this.config.get<string>('INBOUND_WEBHOOK_SECRET')?.trim() ||
+      this.config.get<string>('WEBSITE_WEBHOOK_SECRET')?.trim();
     if (!secret) {
-      throw new BadRequestException('N8N_WEBHOOK_SECRET is not configured');
+      throw new BadRequestException('INBOUND_WEBHOOK_SECRET is not configured');
     }
-    const expectedSig = this.crypto.hmacSha256Hex(secret, JSON.stringify(payload));
+    const payloadToSign = rawBody && rawBody.length > 0 ? rawBody : JSON.stringify(payload);
+    const expectedSig = this.crypto.hmacSha256Hex(secret, payloadToSign);
     if (!signatureHeader || !this.crypto.safeCompare(signatureHeader, expectedSig)) {
-      throw new UnauthorizedException('Invalid n8n webhook HMAC signature');
+      throw new UnauthorizedException('Invalid inbound webhook HMAC signature');
     }
     if (!payload.eventId || !payload.actionType) {
       throw new BadRequestException('eventId and actionType are required');
     }
 
-    await this.ensureN8nAccountExists();
+    await this.ensureNativeAccountExists();
     const { duplicate, event } = await this.recordIdempotentEvent({
-      adapterKey: 'N8N_AUTOMATION',
+      adapterKey: 'NATIVE_AUTOMATION',
       externalEventId: payload.eventId,
       eventType: payload.actionType,
       payload: payload as unknown as Record<string, unknown>,
@@ -565,12 +772,12 @@ export class IntegrationsService {
 
     await this.prisma.auditLog.create({
       data: {
-        action: 'N8N_INBOUND_EVENT_VERIFIED',
+        action: 'SIGNED_INBOUND_EVENT_VERIFIED',
         entityType: 'IntegrationEvent',
         entityId: event.id,
         afterJson: {
           externalEventId: payload.eventId,
-          workflowName: payload.workflowName || 'n8n-workflow',
+          workflowName: payload.workflowName || 'signed-inbound',
           actionType: payload.actionType,
         },
       },
@@ -623,7 +830,8 @@ export class IntegrationsService {
     await this.automations.triggerEvent(
       AutomationTriggerType.NEW_FACEBOOK_LEAD,
       payload.leadgenId,
-      { leadId: lead.id, email: lead.email, fullName: lead.fullName },
+      { leadId: lead.id, email: lead.email, fullName: lead.fullName, source: 'FACEBOOK_LEAD_ADS' },
+      { trustedSystem: true, correlationId: payload.leadgenId },
     );
 
     await this.prisma.integrationEvent.update({
@@ -632,6 +840,288 @@ export class IntegrationsService {
     });
 
     return { deduplicated: false, leadId: lead.id };
+  }
+
+  getSignedGraphOAuthUrl(state: string, mailboxEmail?: string) {
+    const stateSecret = this.getOAuthStateSecret();
+    const payloadStr = Buffer.from(
+      JSON.stringify({
+        s: state,
+        m: mailboxEmail?.trim().toLowerCase() || undefined,
+        nonce: randomBytes(12).toString('hex'),
+        ts: Date.now(),
+      }),
+    ).toString('base64url');
+    const sig = this.crypto.hmacSha256Hex(stateSecret, payloadStr);
+    const signedState = `${payloadStr}.${sig}`;
+    return { url: this.msGraph.getOAuthUrl(signedState) };
+  }
+
+  async completeGraphOAuthCallback(code: string, signedState: string) {
+    if (!code || !signedState || !signedState.includes('.')) {
+      throw new BadRequestException('Missing or invalid OAuth code/state');
+    }
+    const stateSecret = this.getOAuthStateSecret();
+    const [payloadStr, sig] = signedState.split('.');
+    const expectedSig = this.crypto.hmacSha256Hex(stateSecret, payloadStr);
+    if (!sig || !this.crypto.safeCompare(sig, expectedSig)) {
+      throw new UnauthorizedException('Invalid OAuth state HMAC signature');
+    }
+
+    let stateObj: { m?: string; ts?: number; nonce?: string } = {};
+    try {
+      stateObj = JSON.parse(Buffer.from(payloadStr, 'base64url').toString('utf8'));
+    } catch {
+      throw new BadRequestException('Malformed OAuth state payload');
+    }
+
+    if (!stateObj.ts || Date.now() - Number(stateObj.ts) > 10 * 60_000) {
+      throw new UnauthorizedException('OAuth state expired; restart connection flow');
+    }
+    const nonce = stateObj.nonce || payloadStr;
+    const nowMs = Date.now();
+    for (const [k, exp] of this.consumedOAuthNonces.entries()) {
+      if (exp < nowMs) this.consumedOAuthNonces.delete(k);
+    }
+    if (this.consumedOAuthNonces.has(nonce)) {
+      throw new UnauthorizedException('OAuth state nonce already used');
+    }
+    this.consumedOAuthNonces.set(nonce, nowMs + 15 * 60_000);
+
+    const tokenData = await this.msGraph.exchangeAuthorizationCode(code);
+    let mailboxEmail = stateObj.m;
+    let displayName = 'Microsoft 365 Mailbox';
+
+    const meResp = await fetch('https://graph.microsoft.com/v1.0/me', {
+      headers: { Authorization: `Bearer ${tokenData.accessToken}` },
+    }).catch(() => null);
+    if (meResp && meResp.ok) {
+      const meJson: any = await meResp.json().catch(() => ({}));
+      const authenticatedEmail = String(meJson.mail || meJson.userPrincipalName || '')
+        .trim()
+        .toLowerCase();
+      if (mailboxEmail && authenticatedEmail && authenticatedEmail !== mailboxEmail) {
+        throw new UnauthorizedException('Microsoft 365 account does not match requested mailbox');
+      }
+      if (!mailboxEmail && authenticatedEmail) {
+        mailboxEmail = authenticatedEmail;
+      }
+      if (meJson.displayName) displayName = String(meJson.displayName);
+    }
+
+    if (!mailboxEmail) {
+      throw new BadRequestException('Unable to determine connected Microsoft 365 email address');
+    }
+
+    const account = await this.prisma.emailAccount.upsert({
+      where: { emailAddress: mailboxEmail },
+      update: {
+        tenantId: tokenData.tenantId,
+        encryptedAccessToken: this.crypto.encrypt(tokenData.accessToken),
+        ...(tokenData.refreshToken
+          ? { encryptedRefreshToken: this.crypto.encrypt(tokenData.refreshToken) }
+          : {}),
+        tokenExpiresAt: tokenData.expiresAt,
+        connectionState: IntegrationConnectionState.CONNECTED,
+        lastError: null,
+        lastSyncedAt: new Date(),
+      },
+      create: {
+        emailAddress: mailboxEmail,
+        displayName,
+        tenantId: tokenData.tenantId,
+        encryptedAccessToken: this.crypto.encrypt(tokenData.accessToken),
+        encryptedRefreshToken: tokenData.refreshToken
+          ? this.crypto.encrypt(tokenData.refreshToken)
+          : null,
+        tokenExpiresAt: tokenData.expiresAt,
+        connectionState: IntegrationConnectionState.CONNECTED,
+      },
+    });
+
+    return {
+      connected: true,
+      mailboxId: account.id,
+      emailAddress: account.emailAddress,
+      tokenExpiresAt: account.tokenExpiresAt,
+    };
+  }
+
+  async processWhatsappWebhookPayload(body: Record<string, any>) {
+    const entries = Array.isArray(body?.entry) ? body.entry : [];
+    let processedStatuses = 0;
+    let processedMessages = 0;
+
+    for (const entry of entries) {
+      const changes = Array.isArray(entry?.changes) ? entry.changes : [];
+      for (const change of changes) {
+        const statuses = Array.isArray(change?.value?.statuses) ? change.value.statuses : [];
+        for (const st of statuses) {
+          const eventId = `${st.id || 'wamid'}:${st.status || 'status'}`;
+          const { duplicate } = await this.recordIdempotentEvent({
+            adapterKey: 'WHATSAPP_CLOUD',
+            externalEventId: eventId,
+            eventType: `STATUS_${String(st.status || 'UNKNOWN').toUpperCase()}`,
+            payload: st,
+          });
+          const upper = String(st.status || '').toUpperCase();
+          if (
+            st.id &&
+            this.communications &&
+            (upper === 'SENT' || upper === 'DELIVERED' || upper === 'READ' || upper === 'FAILED')
+          ) {
+            await this.communications
+              .updateWhatsAppDeliveryReceipt({
+                waMessageId: String(st.id),
+                status: upper as 'SENT' | 'DELIVERED' | 'READ' | 'FAILED',
+              })
+              .catch(() => null);
+          }
+          if (!duplicate) processedStatuses++;
+        }
+
+        const messages = Array.isArray(change?.value?.messages) ? change.value.messages : [];
+        const contacts = Array.isArray(change?.value?.contacts) ? change.value.contacts : [];
+        for (const msg of messages) {
+          const waMessageId = String(msg?.id || '').trim();
+          const waPhone = String(msg?.from || '').trim();
+          const textBody =
+            msg?.text?.body ||
+            msg?.button?.text ||
+            msg?.interactive?.button_reply?.title ||
+            msg?.interactive?.list_reply?.title ||
+            (msg?.type ? `[${String(msg.type).toUpperCase()}]` : '');
+          if (!waMessageId || !waPhone || !textBody) continue;
+
+          const { duplicate, event } = await this.recordIdempotentEvent({
+            adapterKey: 'WHATSAPP_CLOUD',
+            externalEventId: `msg:${waMessageId}`,
+            eventType: `INBOUND_MESSAGE_${String(msg.type || 'TEXT').toUpperCase()}`,
+            payload: msg,
+          });
+          if (!duplicate && this.communications) {
+            const matchedContact = contacts.find((c: any) => c?.wa_id === waPhone) || contacts[0];
+            await this.communications.ingestInboundWhatsAppMessage({
+              waMessageId,
+              waPhone,
+              profileName: matchedContact?.profile?.name ? String(matchedContact.profile.name) : undefined,
+              content: String(textBody),
+              messageType: msg.type ? String(msg.type).toUpperCase() : 'TEXT',
+            });
+            await this.prisma.integrationEvent
+              .update({
+                where: { id: event.id },
+                data: { status: 'PROCESSED', processedAt: new Date() },
+              })
+              .catch(() => null);
+            processedMessages++;
+          }
+        }
+      }
+    }
+
+    return { received: true, processedStatuses, processedMessages };
+  }
+
+  async processFacebookLeadsWebhookPayload(body: Record<string, any>) {
+    const entries = Array.isArray(body?.entry) ? body.entry : [];
+    if (entries.length === 0 && body?.leadgenId && body?.fullName) {
+      return this.handleFacebookLeadWebhook(body as any);
+    }
+
+    const results = [];
+    for (const entry of entries) {
+      const changes = Array.isArray(entry?.changes) ? entry.changes : [];
+      for (const change of changes) {
+        const val = change?.value || {};
+        const leadgenId = String(val.leadgen_id || val.leadgenId || '').trim();
+        if (!leadgenId) continue;
+
+        const fieldMap = new Map<string, string>();
+        if (Array.isArray(val.field_data)) {
+          for (const f of val.field_data) {
+            if (f?.name && Array.isArray(f?.values) && f.values[0]) {
+              fieldMap.set(String(f.name).toLowerCase(), String(f.values[0]));
+            }
+          }
+        }
+
+        const res = await this.handleFacebookLeadWebhook({
+          leadgenId,
+          fullName:
+            fieldMap.get('full_name') ||
+            fieldMap.get('fullname') ||
+            String(val.full_name || val.fullName || `Lead Meta ${leadgenId.slice(-6)}`),
+          email: fieldMap.get('email') || val.email,
+          phone: fieldMap.get('phone_number') || fieldMap.get('phone') || val.phone,
+          companyName: fieldMap.get('company_name') || val.companyName,
+          city: fieldMap.get('city') || val.city,
+          notes: val.form_id ? `Facebook Leadgen Form ${val.form_id}` : undefined,
+        });
+        results.push(res);
+      }
+    }
+
+    return { received: true, count: results.length, results };
+  }
+
+  async syncMatchingMailboxForGraphNotification(item: Record<string, any>) {
+    if (!this.communications) return;
+    const tenantId = item?.tenantId ? String(item.tenantId) : undefined;
+    const mailbox = await this.prisma.emailAccount.findFirst({
+      where: {
+        connectionState: IntegrationConnectionState.CONNECTED,
+        encryptedAccessToken: { not: null },
+        ...(tenantId ? { tenantId } : {}),
+      },
+      orderBy: { lastSyncedAt: 'asc' },
+    });
+    if (mailbox) {
+      await this.communications.syncMailboxDelta(mailbox.id).catch((err) => {
+        this.logger.warn(`Graph webhook delta sync failed for ${mailbox.emailAddress}: ${(err as Error).message}`);
+      });
+    }
+  }
+
+  async refreshMailboxOAuthToken(mailboxId: string) {
+    const mailbox = await this.prisma.emailAccount.findUnique({ where: { id: mailboxId } });
+    if (!mailbox) throw new BadRequestException('Mailbox not found');
+    if (!mailbox.encryptedRefreshToken) {
+      throw new BadRequestException('Mailbox has no stored refresh token; re-authorize via OAuth');
+    }
+
+    try {
+      const decryptedRefresh = this.crypto.decrypt(mailbox.encryptedRefreshToken);
+      const refreshed = await this.msGraph.refreshOAuthToken(decryptedRefresh);
+      const updated = await this.prisma.emailAccount.update({
+        where: { id: mailbox.id },
+        data: {
+          encryptedAccessToken: this.crypto.encrypt(refreshed.accessToken),
+          ...(refreshed.refreshToken
+            ? { encryptedRefreshToken: this.crypto.encrypt(refreshed.refreshToken) }
+            : {}),
+          tokenExpiresAt: refreshed.expiresAt,
+          connectionState: IntegrationConnectionState.CONNECTED,
+          lastError: null,
+        },
+        select: {
+          id: true,
+          emailAddress: true,
+          connectionState: true,
+          tokenExpiresAt: true,
+        },
+      });
+      return updated;
+    } catch (err) {
+      await this.prisma.emailAccount.update({
+        where: { id: mailbox.id },
+        data: {
+          connectionState: IntegrationConnectionState.AUTHENTICATION_REQUIRED,
+          lastError: (err as Error).message,
+        },
+      });
+      throw err;
+    }
   }
 
   async listIntegrationEvents(adapterKey?: string) {
@@ -681,8 +1171,12 @@ export class IntegrationsController {
   @UseGuards(JwtAuthGuard, PermissionsGuard)
   @RequirePermissions('settings:manage')
   @Post(':adapterKey/configure')
-  configure(@Param('adapterKey') adapterKey: string, @Body() body: Record<string, any>) {
-    return this.integrationsService.configureAdapterCredentials(adapterKey, body);
+  configure(
+    @Param('adapterKey') adapterKey: string,
+    @Body() body: ConfigureAdapterDto,
+    @CurrentUser() user: AuthenticatedUser,
+  ) {
+    return this.integrationsService.configureAdapterCredentials(adapterKey, body, user?.id);
   }
 
   @ApiBearerAuth()
@@ -697,8 +1191,30 @@ export class IntegrationsController {
   @UseGuards(JwtAuthGuard, PermissionsGuard)
   @RequirePermissions('settings:manage')
   @Get('microsoft-graph/oauth-url')
-  getGraphOAuthUrl(@Query('state') state = 'innov-outlook-connect') {
-    return { url: this.integrationsService.msGraph.getOAuthUrl(state) };
+  getGraphOAuthUrl(
+    @Query('state') state = 'innov-outlook-connect',
+    @Query('mailboxEmail') mailboxEmail?: string,
+  ) {
+    return this.integrationsService.getSignedGraphOAuthUrl(state, mailboxEmail);
+  }
+
+  @Public()
+  @Get('microsoft-graph/callback')
+  @ApiOperation({ summary: 'OAuth 2.0 authorization code callback storing encrypted Graph tokens' })
+  graphOAuthCallback(
+    @Query('code') code: string,
+    @Query('state') state: string,
+  ) {
+    return this.integrationsService.completeGraphOAuthCallback(code, state);
+  }
+
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, PermissionsGuard)
+  @RequirePermissions('settings:manage')
+  @Post('microsoft-graph/refresh/:mailboxId')
+  @ApiOperation({ summary: 'Refresh stored Microsoft Graph OAuth 2.0 access token' })
+  refreshGraphMailbox(@Param('mailboxId') mailboxId: string) {
+    return this.integrationsService.refreshMailboxOAuthToken(mailboxId);
   }
 
   @Public()
@@ -707,9 +1223,14 @@ export class IntegrationsController {
   @ApiOperation({ summary: 'HMAC-verified website lead webhook for innov-maroc.com forms' })
   websiteWebhook(
     @Headers('x-innov-signature') signature: string | undefined,
-    @Body() body: Record<string, any>,
+    @Body() body: WebsiteWebhookDto,
+    @Req() req: RawBodyRequest<Request>,
   ) {
-    return this.integrationsService.handleWebsiteFormWebhook(signature, body as any);
+    return this.integrationsService.handleWebsiteFormWebhook(
+      signature,
+      body,
+      req.rawBody?.toString('utf8'),
+    );
   }
 
   @Public()
@@ -721,8 +1242,10 @@ export class IntegrationsController {
     @Res() res: Response,
   ) {
     const expected = this.config.get<string>('WHATSAPP_WEBHOOK_VERIFY_TOKEN');
-    if (mode === 'subscribe' && expected && token === expected) {
-      res.status(200).send(challenge);
+    if (mode === 'subscribe' && this.integrationsService.verifyChallengeToken(token, expected)) {
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.status(200).send(String(challenge ?? ''));
       return;
     }
     res.status(403).json({ error: 'WhatsApp webhook verification token mismatch' });
@@ -741,18 +1264,8 @@ export class IntegrationsController {
   @UseGuards(JwtAuthGuard, PermissionsGuard)
   @RequirePermissions('settings:manage')
   @Post('outbox/enqueue')
-  @ApiOperation({ summary: 'Enqueue an idempotent Transactional Outbox event for n8n/external dispatch' })
-  enqueueOutbox(
-    @Body()
-    body: {
-      aggregateType: string;
-      aggregateId: string;
-      eventType: string;
-      idempotencyKey: string;
-      destination?: string;
-      payload?: Record<string, unknown>;
-    },
-  ) {
+  @ApiOperation({ summary: 'Enqueue an idempotent Transactional Outbox event for native or external signed dispatch' })
+  enqueueOutbox(@Body() body: EnqueueOutboxDto) {
     return this.integrationsService.outbox.enqueue({
       aggregateType: body.aggregateType,
       aggregateId: body.aggregateId,
@@ -782,44 +1295,33 @@ export class IntegrationsController {
   }
 
   @Public()
-  @Post('webhooks/n8n')
+  @Post('webhooks/signed')
   @HttpCode(200)
-  @ApiOperation({ summary: 'HMAC-verified idempotent inbound callback endpoint for n8n workflows' })
-  n8nWebhook(
-    @Headers('x-n8n-signature') signature: string | undefined,
-    @Body() body: Record<string, any>,
+  @ApiOperation({ summary: 'HMAC-verified idempotent inbound callback endpoint for signed automation webhooks' })
+  signedWebhook(
+    @Headers('x-innov-signature') signature: string | undefined,
+    @Body() body: SignedInboundWebhookDto,
+    @Req() req: RawBodyRequest<Request>,
   ) {
-    return this.integrationsService.handleN8nInboundWebhook(signature, body as any);
+    return this.integrationsService.handleSignedInboundWebhook(
+      signature,
+      body,
+      req.rawBody?.toString('utf8'),
+    );
   }
 
   @Public()
   @Post('webhooks/whatsapp')
   @HttpCode(200)
-  @ApiOperation({ summary: 'Official WhatsApp Cloud API webhook with optional HMAC-SHA256 verification and idempotency' })
+  @ApiOperation({ summary: 'Official WhatsApp Cloud API webhook with HMAC-SHA256 verification and idempotency' })
   async handleWhatsappCloudWebhook(
     @Headers('x-hub-signature-256') signature: string | undefined,
     @Body() body: Record<string, any>,
+    @Req() req: RawBodyRequest<Request>,
   ) {
-    this.integrationsService.verifyWhatsappSignature(signature, JSON.stringify(body));
-    const entries = Array.isArray(body?.entry) ? body.entry : [];
-    let processedStatuses = 0;
-    for (const entry of entries) {
-      const changes = Array.isArray(entry?.changes) ? entry.changes : [];
-      for (const change of changes) {
-        const statuses = Array.isArray(change?.value?.statuses) ? change.value.statuses : [];
-        for (const st of statuses) {
-          const eventId = `${st.id || 'wamid'}:${st.status || 'status'}`;
-          await this.integrationsService.recordIdempotentEvent({
-            adapterKey: 'WHATSAPP_CLOUD',
-            externalEventId: eventId,
-            eventType: `STATUS_${String(st.status || 'UNKNOWN').toUpperCase()}`,
-            payload: st,
-          });
-          processedStatuses++;
-        }
-      }
-    }
-    return { received: true, processedStatuses };
+    const rawStr = req.rawBody ? req.rawBody.toString('utf8') : JSON.stringify(body);
+    this.integrationsService.verifyWhatsappSignature(signature, rawStr);
+    return this.integrationsService.processWhatsappWebhookPayload(body || {});
   }
 
   @Public()
@@ -831,11 +1333,27 @@ export class IntegrationsController {
     @Res() res: Response,
   ) {
     const expected = this.config.get<string>('META_WEBHOOK_VERIFY_TOKEN');
-    if (mode === 'subscribe' && expected && token === expected) {
-      res.status(200).send(challenge);
+    if (mode === 'subscribe' && this.integrationsService.verifyChallengeToken(token, expected)) {
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.status(200).send(String(challenge ?? ''));
       return;
     }
     res.status(403).json({ error: 'Meta webhook verification token mismatch' });
+  }
+
+  @Public()
+  @Post('webhooks/facebook-leads')
+  @HttpCode(200)
+  @ApiOperation({ summary: 'Meta Facebook Lead Ads webhook with X-Hub-Signature-256 verification and lead capture' })
+  handleFacebookLeadsWebhook(
+    @Headers('x-hub-signature-256') signature: string | undefined,
+    @Body() body: FacebookLeadWebhookDto,
+    @Req() req: RawBodyRequest<Request>,
+  ) {
+    const rawStr = req.rawBody ? req.rawBody.toString('utf8') : JSON.stringify(body);
+    this.integrationsService.verifyWhatsappSignature(signature, rawStr);
+    return this.integrationsService.processFacebookLeadsWebhookPayload(body as any);
   }
 
   @Public()
@@ -846,27 +1364,35 @@ export class IntegrationsController {
     @Res() res: Response,
   ) {
     if (validationToken) {
-      res.setHeader('Content-Type', 'text/plain');
-      res.status(200).send(validationToken);
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.status(200).send(String(validationToken));
       return;
     }
     const notifications = Array.isArray(body?.value) ? body.value : [];
     for (const item of notifications) {
       this.integrationsService.verifyGraphClientState(item.clientState);
-      const eventId = String(item.subscriptionId || 'sub') + ':' + String(item.resourceData?.id || Date.now());
-      await this.integrationsService.recordIdempotentEvent({
+      const resourceKey =
+        item.resourceData?.id ||
+        item.resource ||
+        this.integrationsService.sha256Payload(JSON.stringify(item));
+      const eventId = `${String(item.subscriptionId || 'sub')}:${String(resourceKey)}`;
+      const { duplicate } = await this.integrationsService.recordIdempotentEvent({
         adapterKey: 'MICROSOFT_GRAPH',
         externalEventId: eventId,
         eventType: String(item.changeType || 'created'),
         payload: item,
       });
+      if (!duplicate) {
+        await this.integrationsService.syncMatchingMailboxForGraphNotification(item);
+      }
     }
     res.status(202).json({ accepted: true });
   }
 }
 
 @Module({
-  imports: [CrmModule, AutomationsModule, LifecycleModule],
+  imports: [CrmModule, AutomationsModule, LifecycleModule, CommunicationsModule],
   controllers: [IntegrationsController],
   providers: [
     MicrosoftGraphAdapter,
@@ -875,7 +1401,7 @@ export class IntegrationsController {
     WebsiteWebhookAdapter,
     EmailDeliveryAdapter,
     PaymentProviderAdapter,
-    N8nAutomationAdapter,
+    NativeAutomationAdapter,
     IntegrationsService,
   ],
   exports: [IntegrationsService],

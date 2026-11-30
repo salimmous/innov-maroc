@@ -66,6 +66,7 @@ export default function TasksCalendarEnterprisePage() {
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
   const [createOpen, setCreateOpen] = useState(false);
+  const [taskFeedback, setTaskFeedback] = useState<string | null>(null);
   const [form, setForm] = useState({
     title: '',
     taskType: 'FOLLOW_UP',
@@ -98,6 +99,7 @@ export default function TasksCalendarEnterprisePage() {
       }),
     onSuccess: () => {
       setCreateOpen(false);
+      setTaskFeedback(null);
       setForm({
         title: '',
         taskType: 'FOLLOW_UP',
@@ -109,6 +111,7 @@ export default function TasksCalendarEnterprisePage() {
       queryClient.invalidateQueries({ queryKey: ['tasks-list'] });
       queryClient.invalidateQueries({ queryKey: ['tasks-calendar'] });
     },
+    onError: (err) => setTaskFeedback((err as Error).message),
   });
 
   const statusMutation = useMutation({
@@ -118,9 +121,11 @@ export default function TasksCalendarEnterprisePage() {
         body: JSON.stringify({ status }),
       }),
     onSuccess: () => {
+      setTaskFeedback(null);
       queryClient.invalidateQueries({ queryKey: ['tasks-list'] });
       queryClient.invalidateQueries({ queryKey: ['tasks-calendar'] });
     },
+    onError: (err) => setTaskFeedback((err as Error).message),
   });
 
   const allTasks: any[] = tasksQuery.data?.data || [];
@@ -131,7 +136,12 @@ export default function TasksCalendarEnterprisePage() {
 
   const filteredTasks = useMemo(() => {
     return allTasks.filter((t: any) => {
-      if (scope === 'mine' && t.assigneeId !== user?.id && t.createdById !== user?.id) {
+      if (
+        scope === 'mine' &&
+        t.assigneeId !== user?.id &&
+        t.creatorId !== user?.id &&
+        t.createdById !== user?.id
+      ) {
         return false;
       }
       if (scope === 'overdue' && !isTaskOverdue(t)) return false;
@@ -150,7 +160,10 @@ export default function TasksCalendarEnterprisePage() {
   const openCount = allTasks.filter((t: any) => t.status !== 'COMPLETED').length;
   const overdueCount = allTasks.filter(isTaskOverdue).length;
   const myTasksCount = allTasks.filter(
-    (t: any) => t.assigneeId === user?.id || t.createdById === user?.id,
+    (t: any) =>
+      t.assigneeId === user?.id ||
+      t.creatorId === user?.id ||
+      t.createdById === user?.id,
   ).length;
 
   return (
@@ -200,6 +213,22 @@ export default function TasksCalendarEnterprisePage() {
           tone="success"
         />
       </div>
+
+      {taskFeedback && (
+        <div
+          role="alert"
+          className="rounded-panel border border-rose-300 bg-rose-50 px-4 py-2.5 text-xs text-rose-900 flex justify-between items-center"
+        >
+          <span>{taskFeedback}</span>
+          <button
+            type="button"
+            onClick={() => setTaskFeedback(null)}
+            className="underline min-h-0 py-0.5"
+          >
+            Fermer
+          </button>
+        </div>
+      )}
 
       {/* View Switcher & Scope Controls */}
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -501,66 +530,103 @@ export default function TasksCalendarEnterprisePage() {
           loading={calendarQuery.isLoading}
           error={calendarQuery.error as Error | null}
         >
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-            <section className="rounded-panel border border-edge bg-surface p-4 space-y-3">
-              <h2 className="text-[14.5px] font-semibold text-ink border-b border-edge pb-2">
-                Echeances taches ({(calendarQuery.data?.data?.tasks || []).length})
-              </h2>
-              {(calendarQuery.data?.data?.tasks || []).length === 0 ? (
-                <p className="text-xs text-muted py-2">
-                  Aucune tache datee sur le calendrier.
-                </p>
-              ) : (
-                <ul className="space-y-2 m-0 p-0 list-none">
-                  {(calendarQuery.data?.data?.tasks || []).map((t: any) => (
-                    <li
-                      key={t.id}
-                      className="rounded-control border border-edge bg-canvas/50 p-3 flex items-center justify-between gap-2 text-xs"
-                    >
-                      <div>
-                        <p className="font-medium text-ink">{t.title}</p>
-                        <p className="text-muted tabular-nums">
-                          {t.dueAt ? new Date(t.dueAt).toLocaleString('fr-MA') : '-'}
-                        </p>
-                      </div>
-                      <StatusBadge tone="brand" label={t.status} />
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </section>
+          {(() => {
+            const calEvents: any[] = calendarQuery.data?.data?.events || [];
+            const calTasks = calEvents.filter((e) => e.kind === 'TASK');
+            const calSessions = calEvents.filter((e) => e.kind === 'TRAINING_SESSION');
+            const calAppointments = calEvents.filter((e) => e.kind === 'APPOINTMENT');
+            return (
+              <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+                <section className="rounded-panel border border-edge bg-surface p-4 space-y-3">
+                  <h2 className="text-[14.5px] font-semibold text-ink border-b border-edge pb-2">
+                    Echeances taches ({calTasks.length})
+                  </h2>
+                  {calTasks.length === 0 ? (
+                    <p className="text-xs text-muted py-2">
+                      Aucune tache datee sur le calendrier.
+                    </p>
+                  ) : (
+                    <ul className="space-y-2 m-0 p-0 list-none">
+                      {calTasks.map((t: any) => (
+                        <li
+                          key={t.id}
+                          className="rounded-control border border-edge bg-canvas/50 p-3 flex items-center justify-between gap-2 text-xs"
+                        >
+                          <div className="min-w-0">
+                            <p className="font-medium text-ink truncate">{t.title}</p>
+                            <p className="text-muted tabular-nums">
+                              {t.start ? new Date(t.start).toLocaleString('fr-MA') : '-'}
+                              {t.owner ? ` | ${t.owner}` : ''}
+                            </p>
+                          </div>
+                          <StatusBadge tone="brand" label={t.status || 'OPEN'} />
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </section>
 
-            <section className="rounded-panel border border-edge bg-surface p-4 space-y-3">
-              <h2 className="text-[14.5px] font-semibold text-ink border-b border-edge pb-2">
-                Sessions de formation ({(calendarQuery.data?.data?.sessions || []).length})
-              </h2>
-              {(calendarQuery.data?.data?.sessions || []).length === 0 ? (
-                <p className="text-xs text-muted py-2">
-                  Aucune session de formation planifiee.
-                </p>
-              ) : (
-                <ul className="space-y-2 m-0 p-0 list-none">
-                  {(calendarQuery.data?.data?.sessions || []).map((s: any) => (
-                    <li
-                      key={s.id}
-                      className="rounded-control border border-edge bg-canvas/50 p-3 flex items-center justify-between gap-2 text-xs"
-                    >
-                      <div>
-                        <p className="font-medium text-ink">
-                          {s.programme?.title || s.reference}
-                        </p>
-                        <p className="text-muted tabular-nums">
-                          {new Date(s.startDate).toLocaleDateString('fr-MA')} -{' '}
-                          {new Date(s.endDate).toLocaleDateString('fr-MA')}
-                        </p>
-                      </div>
-                      <StatusBadge tone="info" label={s.deliveryMode || 'SESSION'} />
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </section>
-          </div>
+                <section className="rounded-panel border border-edge bg-surface p-4 space-y-3">
+                  <h2 className="text-[14.5px] font-semibold text-ink border-b border-edge pb-2">
+                    Sessions de formation ({calSessions.length})
+                  </h2>
+                  {calSessions.length === 0 ? (
+                    <p className="text-xs text-muted py-2">
+                      Aucune session de formation planifiee.
+                    </p>
+                  ) : (
+                    <ul className="space-y-2 m-0 p-0 list-none">
+                      {calSessions.map((s: any) => (
+                        <li
+                          key={s.id}
+                          className="rounded-control border border-edge bg-canvas/50 p-3 flex items-center justify-between gap-2 text-xs"
+                        >
+                          <div className="min-w-0">
+                            <p className="font-medium text-ink truncate">{s.title}</p>
+                            <p className="text-muted tabular-nums">
+                              {s.start ? new Date(s.start).toLocaleDateString('fr-MA') : '-'} -{' '}
+                              {s.end ? new Date(s.end).toLocaleDateString('fr-MA') : '-'}
+                              {s.location ? ` | ${s.location}` : ''}
+                            </p>
+                          </div>
+                          <StatusBadge tone="info" label={s.status || 'SESSION'} />
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </section>
+
+                <section className="rounded-panel border border-edge bg-surface p-4 space-y-3">
+                  <h2 className="text-[14.5px] font-semibold text-ink border-b border-edge pb-2">
+                    Rendez-vous B2B ({calAppointments.length})
+                  </h2>
+                  {calAppointments.length === 0 ? (
+                    <p className="text-xs text-muted py-2">
+                      Aucun rendez-vous planifie sur cette periode.
+                    </p>
+                  ) : (
+                    <ul className="space-y-2 m-0 p-0 list-none">
+                      {calAppointments.map((a: any) => (
+                        <li
+                          key={a.id}
+                          className="rounded-control border border-edge bg-canvas/50 p-3 flex items-center justify-between gap-2 text-xs"
+                        >
+                          <div className="min-w-0">
+                            <p className="font-medium text-ink truncate">{a.title}</p>
+                            <p className="text-muted tabular-nums">
+                              {a.start ? new Date(a.start).toLocaleString('fr-MA') : '-'}
+                              {a.owner ? ` | ${a.owner}` : ''}
+                            </p>
+                          </div>
+                          <StatusBadge tone="success" label={a.status || 'CONFIRMED'} />
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </section>
+              </div>
+            );
+          })()}
         </DataStateView>
       )}
 

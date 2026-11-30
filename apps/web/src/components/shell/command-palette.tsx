@@ -16,6 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import { apiFetch } from '@/lib/api';
+import { useAuth } from '@/lib/auth-context';
 import { EnterpriseIcon } from '@/components/ui/primitives';
 import { NavItemSpec, QUICK_CREATE_ACTIONS } from './nav-config';
 
@@ -63,6 +64,7 @@ export function CommandPalette({
   navItems: Array<NavItemSpec & { categoryLabel: string }>;
 }) {
   const router = useRouter();
+  const { hasPermission } = useAuth();
   const dialogRef = useRef<HTMLDialogElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const titleId = useId();
@@ -106,15 +108,21 @@ export function CommandPalette({
     enabled: open && debounced.length >= 2,
     queryFn: async () => {
       const q = encodeURIComponent(debounced);
+      const empty = Promise.resolve({ success: true, data: [] as any[] });
+      const canCrm = hasPermission('crm:read');
+      const canFinance = hasPermission('finance:read');
+      const canTraining = hasPermission('training:read');
+      const canTasks = hasPermission('tasks:read');
+      const canDocs = hasPermission('documents:read');
       const [customers, companies, leads, invoices, programmes, tasks, documents] =
         await Promise.allSettled([
-          apiFetch<any[]>(`/crm/customers?search=${q}&page=1&pageSize=4`),
-          apiFetch<any[]>(`/crm/companies?search=${q}&page=1&pageSize=4`),
-          apiFetch<any[]>(`/crm/leads?search=${q}&page=1&pageSize=4`),
-          apiFetch<any[]>(`/finance/invoices?search=${q}&page=1&pageSize=4`),
-          apiFetch<any[]>(`/training/programmes?search=${q}&page=1&pageSize=4`),
-          apiFetch<any[]>(`/tasks?search=${q}`),
-          apiFetch<any[]>(`/documents`),
+          canCrm ? apiFetch<any[]>(`/crm/customers?search=${q}&page=1&pageSize=4`) : empty,
+          canCrm ? apiFetch<any[]>(`/crm/companies?search=${q}&page=1&pageSize=4`) : empty,
+          canCrm ? apiFetch<any[]>(`/crm/leads?search=${q}&page=1&pageSize=4`) : empty,
+          canFinance ? apiFetch<any[]>(`/finance/invoices?search=${q}&page=1&pageSize=4`) : empty,
+          canTraining ? apiFetch<any[]>(`/training/programmes?search=${q}&page=1&pageSize=4`) : empty,
+          canTasks ? apiFetch<any[]>(`/tasks?search=${q}`) : empty,
+          canDocs ? apiFetch<any[]>(`/documents?search=${q}`) : empty,
         ]);
 
       const extract = (res: PromiseSettledResult<any>) =>
@@ -136,7 +144,7 @@ export function CommandPalette({
           .slice(0, 4),
         documents: extract(documents)
           .filter((d: any) =>
-            `${d.title || ''} ${d.fileName || ''}`.toLowerCase().includes(lower),
+            `${d.title || ''} ${d.filename || d.fileName || ''}`.toLowerCase().includes(lower),
           )
           .slice(0, 4),
       };
@@ -152,8 +160,8 @@ export function CommandPalette({
       d.customers.forEach((c: any) =>
         list.push({
           id: `cust-${c.id}`,
-          label: c.name || c.company?.name || c.customerCode,
-          subtitle: `${c.customerCode || ''} ${c.email || c.company?.city || ''}`.trim(),
+          label: c.displayName || c.name || c.company?.name || c.customerCode,
+          subtitle: `${c.customerCode || ''} ${c.billingEmail || c.email || c.company?.city || ''}`.trim(),
           group: 'Clients',
           href: `/crm/customers/${c.id}`,
           icon: <User className="h-4 w-4 text-brand" aria-hidden="true" />,
@@ -183,7 +191,7 @@ export function CommandPalette({
         list.push({
           id: `inv-${inv.id}`,
           label: inv.reference || inv.invoiceNumber || 'Facture',
-          subtitle: `${inv.status || ''} - ${inv.totalMad ?? 0} MAD`,
+          subtitle: `${inv.status || ''} - ${inv.totalTtc ?? inv.totalMad ?? 0} MAD`,
           group: 'Factures',
           href: '/sales?tab=invoices',
           icon: <FileText className="h-4 w-4 text-status-ok" aria-hidden="true" />,
@@ -193,7 +201,7 @@ export function CommandPalette({
         list.push({
           id: `prog-${p.id}`,
           label: p.title,
-          subtitle: p.code || p.category?.name || 'Programme Formation',
+          subtitle: p.reference || p.code || p.category?.name || 'Programme Formation',
           group: 'Formations',
           href: '/training?tab=catalogue',
           icon: <GraduationCap className="h-4 w-4 text-status-info" aria-hidden="true" />,
@@ -212,7 +220,7 @@ export function CommandPalette({
       d.documents.forEach((doc: any) =>
         list.push({
           id: `doc-${doc.id}`,
-          label: doc.title || doc.fileName,
+          label: doc.title || doc.filename || doc.fileName,
           subtitle: doc.category || 'Document',
           group: 'Documents',
           href: '/documents',
@@ -222,7 +230,9 @@ export function CommandPalette({
     }
 
     const matchedActions = QUICK_CREATE_ACTIONS.filter(
-      (a) => !q || a.label.toLowerCase().includes(q) || a.category.toLowerCase().includes(q),
+      (a) =>
+        (!a.permission || hasPermission(a.permission)) &&
+        (!q || a.label.toLowerCase().includes(q) || a.category.toLowerCase().includes(q)),
     );
     matchedActions.forEach((a) =>
       list.push({
@@ -254,7 +264,7 @@ export function CommandPalette({
     );
 
     return list;
-  }, [liveSearchQuery.data, debounced, query, navItems]);
+  }, [liveSearchQuery.data, debounced, query, navItems, hasPermission]);
 
   useEffect(() => {
     setActiveIndex(0);
@@ -272,9 +282,9 @@ export function CommandPalette({
       {...({ closedby: 'any' } as any)}
       className="command-palette-dialog"
     >
-      <h1 id={titleId} className="sr-only">
+      <h2 id={titleId} className="sr-only">
         Palette de commandes et recherche globale INNOV MAROC OS
-      </h1>
+      </h2>
       <div className="flex items-center gap-2.5 border-b border-edge px-4 py-3 bg-surface">
         <Search className="h-4 w-4 text-subtle shrink-0" aria-hidden="true" />
         <input

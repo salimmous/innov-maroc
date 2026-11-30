@@ -89,12 +89,16 @@ export class CustomerMemoryService {
     }
 
     const injection = this.policyGuard.inspectPromptInjection(input.summary);
-    if (injection.blocked) {
+    const factsStr = input.factsJson ? JSON.stringify(input.factsJson) : '';
+    const factsInjection = factsStr ? this.policyGuard.inspectPromptInjection(factsStr) : null;
+    if (injection.blocked || factsInjection?.blocked) {
+      const patterns = [...injection.matchedPatterns, ...(factsInjection?.matchedPatterns || [])];
       throw new BadRequestException(
-        `Rejected memory write due to prompt injection patterns (${injection.matchedPatterns.join(', ')})`,
+        `Rejected memory write due to prompt injection patterns (${patterns.join(', ')})`,
       );
     }
 
+    const piiRedacted = this.policyGuard.redactPiiForCndp(injection.sanitizedText);
     const detectedLang = input.language || this.policyGuard.detectLanguage(input.summary);
     const expiresAt =
       input.retentionDays && input.retentionDays > 0
@@ -108,7 +112,7 @@ export class CustomerMemoryService {
         channel: (input.channel || 'CRM').toUpperCase(),
         memoryType: (input.memoryType || 'CONVERSATION_FACT').toUpperCase(),
         language: detectedLang,
-        summary: injection.sanitizedText,
+        summary: piiRedacted.sanitized,
         factsJson: input.factsJson || {},
         sourceReference: input.sourceReference || null,
         confidence: input.confidence ?? 0.85,

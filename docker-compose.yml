@@ -5,10 +5,10 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-innov}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-innov_change_me_in_prod}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
       POSTGRES_DB: ${POSTGRES_DB:-innov_maroc_os}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - innov_pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -21,13 +21,13 @@ services:
     image: redis:7-alpine
     container_name: innov-maroc-redis
     restart: unless-stopped
-    command: ["redis-server", "--appendonly", "yes"]
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}"]
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     volumes:
       - innov_redisdata:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "REDISCLI_AUTH=$${REDIS_PASSWORD} redis-cli ping"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -46,20 +46,50 @@ services:
     environment:
       NODE_ENV: production
       API_PORT: 4000
-      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
-      DATABASE_URL: postgresql://${POSTGRES_USER:-innov}:${POSTGRES_PASSWORD:-innov_change_me_in_prod}@postgres:5432/${POSTGRES_DB:-innov_maroc_os}?schema=public
+      CORS_ORIGINS: ${CORS_ORIGINS:?Set CORS_ORIGINS in .env}
+      PUBLIC_APP_URL: ${PUBLIC_APP_URL:-}
+      ENABLE_SWAGGER: ${ENABLE_SWAGGER:-false}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-innov}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-innov_maroc_os}?schema=public
       REDIS_ENABLED: "true"
-      REDIS_URL: redis://redis:6379
-      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:-replace-in-production-access-secret}
-      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:-replace-in-production-refresh-secret}
-      ENCRYPTION_MASTER_KEY: ${ENCRYPTION_MASTER_KEY:-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}
+      REDIS_URL: redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}@redis:6379
+      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:?Set strong JWT_ACCESS_SECRET in .env}
+      JWT_ACCESS_TTL: ${JWT_ACCESS_TTL:-15m}
+      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?Set strong JWT_REFRESH_SECRET in .env}
+      ENCRYPTION_MASTER_KEY: ${ENCRYPTION_MASTER_KEY:?Set 64-hex ENCRYPTION_MASTER_KEY in .env}
+      BACKUP_ENCRYPTION_KEY: ${BACKUP_ENCRYPTION_KEY:-}
+      CAPTCHA_CHALLENGE_SECRET: ${CAPTCHA_CHALLENGE_SECRET:-}
+      TURNSTILE_SECRET_KEY: ${TURNSTILE_SECRET_KEY:-}
+      RECAPTCHA_SECRET_KEY: ${RECAPTCHA_SECRET_KEY:-}
+      AI_CNDP_PII_REDACTION: ${AI_CNDP_PII_REDACTION:-true}
+      AI_REQUIRE_OFFER_APPROVAL: ${AI_REQUIRE_OFFER_APPROVAL:-true}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      RELAYROUTER_API_KEY: ${RELAYROUTER_API_KEY:-}
+      RELAYROUTER_BASE_URL: ${RELAYROUTER_BASE_URL:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
       MS_GRAPH_CLIENT_ID: ${MS_GRAPH_CLIENT_ID:-}
       MS_GRAPH_CLIENT_SECRET: ${MS_GRAPH_CLIENT_SECRET:-}
+      MS_GRAPH_TENANT_ID: ${MS_GRAPH_TENANT_ID:-common}
+      MS_GRAPH_REDIRECT_URI: ${MS_GRAPH_REDIRECT_URI:-}
+      MS_GRAPH_WEBHOOK_URL: ${MS_GRAPH_WEBHOOK_URL:-}
+      MS_GRAPH_WEBHOOK_CLIENT_STATE: ${MS_GRAPH_WEBHOOK_CLIENT_STATE:-}
       WHATSAPP_ACCESS_TOKEN: ${WHATSAPP_ACCESS_TOKEN:-}
       WHATSAPP_PHONE_NUMBER_ID: ${WHATSAPP_PHONE_NUMBER_ID:-}
-      WEBSITE_WEBHOOK_SECRET: ${WEBSITE_WEBHOOK_SECRET:-change-webhook-secret-in-prod}
+      WHATSAPP_APP_SECRET: ${WHATSAPP_APP_SECRET:-}
+      WHATSAPP_WEBHOOK_VERIFY_TOKEN: ${WHATSAPP_WEBHOOK_VERIFY_TOKEN:-}
+      META_APP_ID: ${META_APP_ID:-}
+      META_APP_SECRET: ${META_APP_SECRET:-}
+      META_WEBHOOK_VERIFY_TOKEN: ${META_WEBHOOK_VERIFY_TOKEN:-}
+      WEBSITE_WEBHOOK_SECRET: ${WEBSITE_WEBHOOK_SECRET:?Set WEBSITE_WEBHOOK_SECRET in .env}
+      INBOUND_WEBHOOK_SECRET: ${INBOUND_WEBHOOK_SECRET:-}
+      OUTBOUND_WEBHOOK_BASE_URL: ${OUTBOUND_WEBHOOK_BASE_URL:-}
+      OUTBOUND_WEBHOOK_SECRET: ${OUTBOUND_WEBHOOK_SECRET:-}
+      PAYMENT_PROVIDER_NAME: ${PAYMENT_PROVIDER_NAME:-}
+      PAYMENT_PROVIDER_API_KEY: ${PAYMENT_PROVIDER_API_KEY:-}
+      PAYMENT_PROVIDER_WEBHOOK_SECRET: ${PAYMENT_PROVIDER_WEBHOOK_SECRET:-}
       SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_SECURE: ${SMTP_SECURE:-false}
       SMTP_USER: ${SMTP_USER:-}
       SMTP_PASS: ${SMTP_PASS:-}
       STORAGE_LOCAL_DIR: /app/uploads

@@ -13,6 +13,7 @@ import {
   PageHeader,
   StatusTag,
 } from '@/components/ui/primitives';
+import { ConfirmDialog } from '@/components/ui/overlays';
 
 type SupportTab = 'tickets' | 'portal-access';
 
@@ -41,6 +42,11 @@ export default function SupportAndPortalAdminPage() {
   const [issueTokenOpen, setIssueTokenOpen] = useState(false);
   const [issuedSecret, setIssuedSecret] = useState<{ token: string; path: string } | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [confirmRevokeToken, setConfirmRevokeToken] = useState<{
+    id: string;
+    label: string;
+    email: string;
+  } | null>(null);
 
   const [ticketForm, setTicketForm] = useState({
     customerId: '',
@@ -592,7 +598,13 @@ export default function SupportAndPortalAdminPage() {
                   !t.revokedAt ? (
                     <button
                       type="button"
-                      onClick={() => revokeTokenMutation.mutate(t.id)}
+                      onClick={() =>
+                        setConfirmRevokeToken({
+                          id: t.id,
+                          label: t.label || 'Acces Portail',
+                          email: t.email || '',
+                        })
+                      }
                       className="rounded-control border border-control bg-surface px-2.5 py-1 text-xs font-medium text-ink hover:bg-elevated"
                     >
                       Revoquer
@@ -794,6 +806,21 @@ export default function SupportAndPortalAdminPage() {
           </button>
         </form>
       </ModalDialog>
+
+      <ConfirmDialog
+        open={Boolean(confirmRevokeToken)}
+        onClose={() => setConfirmRevokeToken(null)}
+        title="Revoquer ce jeton Portail Client ?"
+        description={`L'acces externe "${confirmRevokeToken?.label || ''}" (${confirmRevokeToken?.email || ''}) sera immediatement invalide (HTTP 401).`}
+        confirmLabel="Revoquer l'acces"
+        destructive
+        busy={revokeTokenMutation.isPending}
+        onConfirm={() => {
+          if (!confirmRevokeToken) return;
+          revokeTokenMutation.mutate(confirmRevokeToken.id);
+          setConfirmRevokeToken(null);
+        }}
+      />
     </div>
   );
 }

@@ -25,17 +25,17 @@ All 6 adapters in `apps/api/src/modules/integrations/integrations.module.ts` rep
 
 ---
 
-## Transactional Outbox, n8n Orchestration & Webhook Hardening (Added 2026-11-29)
+## Transactional Outbox, Native Orchestration & Webhook Hardening (Updated 2026-11-30)
+
+> Authoritative documentation moved to [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md) and [docs/NATIVE_AUTOMATION_ENGINE.md](docs/NATIVE_AUTOMATION_ENGINE.md).
 
 ### 1. Transactional Outbox (`outbox_events`)
-- **Authoritative Storage**: PostgreSQL remains the sole authoritative CRM/ERP database. External automation events are written atomically to `outbox_events` with a unique `idempotency_key`.
-- **Dispatcher & DLQ**: `OutboxService` dispatches `PENDING`/`FAILED` events to `N8N_WEBHOOK_BASE_URL` signed with `X-Innov-Outbox-Signature` (HMAC-SHA256 using `N8N_WEBHOOK_SECRET`), applies exponential retry backoff up to `max_retries`, transitions exhausted records to `DEAD_LETTER`, and supports manual replay via `POST /api/v1/integrations/outbox/:id/replay`.
-- **Honest Configuration State**: When `N8N_WEBHOOK_BASE_URL` is absent, events remain safely in `PENDING` rather than simulating delivery.
+- **Authoritative Storage**: PostgreSQL remains the sole authoritative CRM/ERP database. Automation events are written atomically to `outbox_events` with a unique `idempotency_key` and default `destination = 'NATIVE_AUTOMATION'`.
+- **Dispatcher & DLQ**: `OutboxService` dispatches `PENDING`/`FAILED` events natively to registered in-process subscribers (`registerSubscriber`), supports optional signed webhooks (`EXTERNAL_WEBHOOK` via `OUTBOUND_WEBHOOK_BASE_URL`), applies exponential retry backoff up to `max_retries`, transitions exhausted records to `DEAD_LETTER`, and supports manual replay via `POST /api/v1/integrations/outbox/:id/replay`.
 
-### 2. n8n Integration Adapter (`N8N_AUTOMATION`)
-- **Adapter Health**: Monitored via `GET /api/v1/integrations` alongside Microsoft Graph, WhatsApp Cloud, Meta Lead Ads, Website Webhook, SMTP, and Payment Gateway.
-- **Inbound Callback**: `POST /api/v1/integrations/webhooks/n8n` enforces timing-safe HMAC-SHA256 `x-n8n-signature` verification, idempotent deduplication in `integration_events`, and `AuditLog` persistence.
-- **Workflow Blueprints**: Reusable JSON blueprints stored in `infra/n8n/workflows/innov-outbox-lead-router.json` and `infra/n8n/workflows/innov-training-session-reminders.json`.
+### 2. Native Workflow Engine Adapter (`NATIVE_AUTOMATION`)
+- **Adapter Health**: Monitored via `GET /api/v1/integrations` alongside Microsoft Graph, WhatsApp Cloud, Meta Lead Ads, Website Webhook, SMTP, and Payment Gateway. External workflow dependencies (`n8n`) have been completely removed.
+- **Inbound Signed Callback**: `POST /api/v1/integrations/webhooks/signed` enforces timing-safe HMAC-SHA256 `x-innov-signature` verification (`INBOUND_WEBHOOK_SECRET || WEBSITE_WEBHOOK_SECRET`), idempotent deduplication in `integration_events`, and `AuditLog` persistence.
 
 ### 3. Webhook Security Hardening
 - **WhatsApp Cloud (`POST /api/v1/integrations/webhooks/whatsapp`)**: Enforces `x-hub-signature-256` HMAC-SHA256 verification when `META_APP_SECRET` is configured.

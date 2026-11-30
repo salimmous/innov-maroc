@@ -26,6 +26,22 @@ import {
 import { JwtAuthGuard, PermissionsGuard } from '../../common/guards/rbac.guards';
 import { LifecycleModule } from '../lifecycle/lifecycle.module';
 import { AutomationsModule } from '../automations/automations.module';
+import {
+  ApproveQuotationDto,
+  ConvertQuotationDto,
+  CreateExpenseDto,
+  CreateInvoiceDto,
+  CreateQuotationDto,
+  CreateTaxConfigDto,
+  IssueCreditNoteDto,
+  ReconcilePaymentDto,
+  RecordPaymentDto,
+  RefundPaymentDto,
+  UpdateExpenseStatusDto,
+  UpdateInvoiceStatusDto,
+  UpdateQuotationStatusDto,
+  VerifyPaymentDto,
+} from './dto/finance.dto';
 
 @ApiTags('Finance & Invoicing')
 @ApiBearerAuth()
@@ -52,8 +68,8 @@ export class FinanceController {
 
   @Post('tax-configurations')
   @RequirePermissions('settings:manage')
-  createTaxConfig(@Body() body: Record<string, any>) {
-    return this.financeService.createTaxConfig(body as any);
+  createTaxConfig(@Body() body: CreateTaxConfigDto) {
+    return this.financeService.createTaxConfig(body);
   }
 
   @Get('quotations')
@@ -66,10 +82,10 @@ export class FinanceController {
   @RequirePermissions('finance:write')
   @ApiOperation({ summary: 'Create quotation (Draft or Pending Approval) with line items' })
   createQuotation(
-    @Body() body: Record<string, any>,
+    @Body() body: CreateQuotationDto,
     @CurrentUser() user: AuthenticatedUser,
   ) {
-    return this.financeService.createQuotation(body as any, user.id);
+    return this.financeService.createQuotation(body, user.id);
   }
 
   @Post('quotations/:id/approve')
@@ -77,7 +93,7 @@ export class FinanceController {
   @ApiOperation({ summary: 'Approve quotation for client dispatch' })
   approveQuotation(
     @Param('id') id: string,
-    @Body() body: { markSent?: boolean },
+    @Body() body: ApproveQuotationDto,
     @CurrentUser() user: AuthenticatedUser,
   ) {
     return this.financeService.approveQuotation(id, user.id, Boolean(body?.markSent));
@@ -90,7 +106,7 @@ export class FinanceController {
   })
   updateQuotationStatus(
     @Param('id') id: string,
-    @Body() body: { status: QuotationStatus; notes?: string },
+    @Body() body: UpdateQuotationStatusDto,
     @CurrentUser() user: AuthenticatedUser,
   ) {
     return this.financeService.updateQuotationStatus(
@@ -115,7 +131,7 @@ export class FinanceController {
   @RequirePermissions('finance:write')
   convertToInvoice(
     @Param('id') id: string,
-    @Body() body: { dueInDays?: number; paymentTerms?: string },
+    @Body() body: ConvertQuotationDto,
     @CurrentUser() user: AuthenticatedUser,
   ) {
     return this.financeService.convertQuotationToInvoice(
@@ -135,17 +151,17 @@ export class FinanceController {
   @Post('invoices')
   @RequirePermissions('finance:write')
   createInvoice(
-    @Body() body: Record<string, any>,
+    @Body() body: CreateInvoiceDto,
     @CurrentUser() user: AuthenticatedUser,
   ) {
-    return this.financeService.createInvoice(body as any, user.id);
+    return this.financeService.createInvoice(body, user.id);
   }
 
   @Patch('invoices/:id/status')
   @RequirePermissions('finance:write')
   updateInvoiceStatus(
     @Param('id') id: string,
-    @Body() body: { status: InvoiceStatus },
+    @Body() body: UpdateInvoiceStatusDto,
     @CurrentUser() user: AuthenticatedUser,
   ) {
     return this.financeService.updateInvoiceStatus(id, body.status, user.id);
@@ -165,7 +181,7 @@ export class FinanceController {
   @RequirePermissions('finance:approve')
   issueCreditNote(
     @Param('id') id: string,
-    @Body() body: { reason: string },
+    @Body() body: IssueCreditNoteDto,
     @CurrentUser() user: AuthenticatedUser,
   ) {
     return this.financeService.issueCreditNote(id, body.reason, user.id);
@@ -182,8 +198,8 @@ export class FinanceController {
   @ApiOperation({
     summary: 'Log incoming payment strictly in PENDING_VERIFICATION state',
   })
-  recordPayment(@Body() body: Record<string, any>) {
-    return this.financeService.recordPayment(body as any);
+  recordPayment(@Body() body: RecordPaymentDto) {
+    return this.financeService.recordPayment(body);
   }
 
   @Post('payments/:id/verify')
@@ -194,7 +210,7 @@ export class FinanceController {
   })
   verifyPayment(
     @Param('id') id: string,
-    @Body() body: { approve?: boolean; rejectionReason?: string },
+    @Body() body: VerifyPaymentDto,
     @CurrentUser() user: AuthenticatedUser,
   ) {
     return this.financeService.verifyPayment(
@@ -210,7 +226,7 @@ export class FinanceController {
   @ApiOperation({ summary: 'Reconcile verified payment against bank statement reference' })
   reconcilePayment(
     @Param('id') id: string,
-    @Body() body: { bankStatementRef: string },
+    @Body() body: ReconcilePaymentDto,
     @CurrentUser() user: AuthenticatedUser,
   ) {
     return this.financeService.reconcilePayment(
@@ -218,6 +234,17 @@ export class FinanceController {
       user.id,
       body.bankStatementRef,
     );
+  }
+
+  @Post('payments/:id/refund')
+  @RequirePermissions('finance:approve')
+  @ApiOperation({ summary: 'Issue verified payment refund and recompute invoice balance' })
+  refundPayment(
+    @Param('id') id: string,
+    @Body() body: RefundPaymentDto,
+    @CurrentUser() user: AuthenticatedUser,
+  ) {
+    return this.financeService.refundPayment(id, user.id, body.reason, body.amountMad);
   }
 
   @Get('payments/:id/receipt-pdf')
@@ -240,17 +267,21 @@ export class FinanceController {
   @Post('expenses')
   @RequirePermissions('finance:write')
   createExpense(
-    @Body() body: Record<string, any>,
+    @Body() body: CreateExpenseDto,
     @CurrentUser() user: AuthenticatedUser,
   ) {
-    return this.financeService.createExpense(body as any, user.id);
+    const canApprove =
+      user.roles.includes('SUPER_ADMIN') ||
+      user.roles.includes('COMPANY_OWNER') ||
+      user.permissions.includes('finance:approve');
+    return this.financeService.createExpense(body as any, user.id, canApprove);
   }
 
   @Patch('expenses/:id/status')
   @RequirePermissions('finance:approve')
   updateExpenseStatus(
     @Param('id') id: string,
-    @Body() body: { status: ExpenseStatus },
+    @Body() body: UpdateExpenseStatusDto,
     @CurrentUser() user: AuthenticatedUser,
   ) {
     return this.financeService.updateExpenseStatus(id, body.status, user.id);

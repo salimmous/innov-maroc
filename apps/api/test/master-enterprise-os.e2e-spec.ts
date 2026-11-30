@@ -33,9 +33,11 @@ describe('INNOV MAROC OS - Master Enterprise Operating System (Domains A-U & Sec
       imports: [AppModule],
     }).compile();
 
-    app = moduleRef.createNestApplication();
+    app = moduleRef.createNestApplication({ rawBody: true });
     app.setGlobalPrefix('api/v1');
-    app.useGlobalPipes(new ValidationPipe({ whitelist: false, transform: true }));
+    app.useGlobalPipes(
+      new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true }),
+    );
     await app.init();
 
     prisma = app.get(PrismaService);
@@ -482,7 +484,7 @@ describe('INNOV MAROC OS - Master Enterprise Operating System (Domains A-U & Sec
       .field('title', 'Programme Formation Partage Client')
       .field('category', 'CUSTOMER_DOC')
       .field('customerId', customerAId)
-      .attach('file', Buffer.from('Shared syllabus PDF'), 'syllabus.pdf')
+      .attach('file', Buffer.from('%PDF-1.4\nShared syllabus PDF'), 'syllabus.pdf')
       .expect(201);
 
     // Issue Customer Portal token for Customer A

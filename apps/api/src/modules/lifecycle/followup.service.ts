@@ -29,10 +29,7 @@ export class FollowUpService {
   ) {}
 
   private async nextFollowUpRef(): Promise<string> {
-    const year = new Date().getFullYear();
-    const count = await this.prisma.followUpTask.count();
-    const rand = Math.floor(100 + Math.random() * 900);
-    return `FUP-${year}-${String(count + 1).padStart(4, '0')}-${rand}`;
+    return this.prisma.nextDocumentReference('FUP', () => this.prisma.followUpTask.count());
   }
 
   async listRules() {

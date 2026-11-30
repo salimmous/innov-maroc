@@ -22,20 +22,20 @@ flowchart TD
     WebForms["innov-maroc.com Forms & External Webhooks"]
   end
 
-  subgraph Backend["NestJS 11 Modular API (/api/v1 + Socket.IO /events)"]
+  subgraph Backend["NestJS 10.4 Modular API (/api/v1 + Socket.IO /events)"]
     AuthRBAC["Auth, TOTP 2FA, 10 Roles, 35 Permissions & Audit Interceptor"]
     Identity360["Central Customer Identity, CRM & Customer 360"]
-    Lifecycle["Acquisition, Website Forms, Appointments & UTC Follow-Up Engine"]
+    Lifecycle["Acquisition, Website Forms, Appointments & Africa/Casablanca Follow-Up Engine"]
     Comms["Multi-Mailbox Outlook Graph & Multi-Number WhatsApp Cloud"]
-    AI["Central AI Orchestrator, 17 Governed Agents & Verified RAG KB"]
-    Auto["Universal Automation Engine (Triggers, Conditions, Branches, Delays, DLQ)"]
-    ERP["Training ERP (Profitability), Finance ERP (MAD/TVA), Contracts & Docs"]
+    AI["Unified AI Workforce (7 Canonical Agents, Domain RBAC) & RAG KB"]
+    Auto["Native Automation Engine (Outbox Bus, Delays, Branches, Registry, Version Snapshots, DLQ)"]
+    ERP["Training ERP (Profitability, Cert PDF/Verify), Finance ERP (MAD/TVA/Refunds), Contracts & Docs"]
     Ops["HR, Projects, Attendance, Internal Approvals, Support SLA & Marketing"]
     Exec["CEO Command Center, Loss Prevention Center & Law 09-08 Privacy"]
   end
 
   subgraph Persistence["Data, Queues & Storage"]
-    PG[("PostgreSQL 16 + Prisma ORM (93 Relational Tables)")]
+    PG[("PostgreSQL 16 + Prisma ORM (113 Models / 114 SQL Tables / 7 Migrations)")]
     Jobs["BullMQ + Redis (with Durable PostgreSQL Queue Fallback)"]
     Vault["SHA-256 Content Vault + Verified JSON Snapshot Backups"]
   end

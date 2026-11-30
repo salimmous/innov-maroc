@@ -13,9 +13,13 @@ import {
   Patch,
   Post,
   Query,
+  Res,
   UnauthorizedException,
   UseGuards,
 } from '@nestjs/common';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { Response } from 'express';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import {
   AppointmentLifecycleStatus,
@@ -36,6 +40,17 @@ import {
 import { JwtAuthGuard, PermissionsGuard } from '../../common/guards/rbac.guards';
 import { SupportModule, SupportService } from '../support/support.module';
 import { LifecycleModule, IdentityService } from '../lifecycle/lifecycle.module';
+import { FinanceModule } from '../finance/finance.module';
+import { FinanceService } from '../finance/finance.service';
+import { TrainingModule } from '../training/training.module';
+import { TrainingService } from '../training/training.service';
+import {
+  IssuePortalTokenDto,
+  PortalAppointmentRequestDto,
+  PortalSupportTicketDto,
+  PortalTicketReplyDto,
+  UpdatePortalProfileDto,
+} from './dto/portal.dto';
 
 @Injectable()
 export class PortalService {
@@ -44,6 +59,8 @@ export class PortalService {
     private readonly crypto: CryptoService,
     private readonly supportService: SupportService,
     private readonly identityService: IdentityService,
+    private readonly financeService: FinanceService,
+    private readonly trainingService: TrainingService,
   ) {}
 
   async issuePortalAccessToken(
@@ -87,7 +104,7 @@ export class PortalService {
       label: record.label,
       expiresAt: record.expiresAt,
       portalAccessToken: rawToken,
-      portalPath: `/portal?token=${rawToken}`,
+      portalPath: `/portal#token=${rawToken}`,
     };
   }
 
@@ -153,6 +170,17 @@ export class PortalService {
     });
 
     return session;
+  }
+
+  private hasPortalScope(session: { scopesJson: unknown }, scope: string): boolean {
+    const scopes = Array.isArray(session.scopesJson) ? session.scopesJson.map(String) : [];
+    return scopes.includes(scope);
+  }
+
+  private requirePortalScope(session: { scopesJson: unknown }, scope: string): void {
+    if (!this.hasPortalScope(session, scope)) {
+      throw new ForbiddenException(`Portal token is not permitted for scope ${scope}`);
+    }
   }
 
   async getPortalDashboard(rawToken: string | undefined, ipAddress?: string) {
@@ -268,6 +296,7 @@ export class PortalService {
           select: {
             id: true,
             certificateNumber: true,
+            verificationCode: true,
             status: true,
             issuedAt: true,
             participant: { select: { firstName: true, lastName: true, email: true } },
@@ -377,15 +406,98 @@ export class PortalService {
             csfEligible: session.customer.company.csfEligible,
           }
         : null,
-      quotations,
-      invoices,
-      payments,
-      registrations,
-      certificates,
-      documents,
-      supportTickets: tickets,
-      appointments,
+      quotations: this.hasPortalScope(session, 'QUOTATIONS_READ') ? quotations : [],
+      invoices: this.hasPortalScope(session, 'INVOICES_READ') ? invoices : [],
+      payments: this.hasPortalScope(session, 'PAYMENTS_READ') ? payments : [],
+      registrations: this.hasPortalScope(session, 'REGISTRATIONS_READ') ? registrations : [],
+      certificates: this.hasPortalScope(session, 'CERTIFICATES_READ') ? certificates : [],
+      documents: this.hasPortalScope(session, 'DOCUMENTS_READ') ? documents : [],
+      supportTickets: this.hasPortalScope(session, 'SUPPORT_TICKETS') ? tickets : [],
+      appointments: this.hasPortalScope(session, 'APPOINTMENTS_REQUEST') ? appointments : [],
     };
+  }
+
+  async resolvePortalDocumentDownload(rawToken: string | undefined, documentId: string) {
+    const session = await this.authenticatePortalSession(rawToken);
+    this.requirePortalScope(session, 'DOCUMENTS_READ');
+
+    const doc = await this.prisma.document.findFirst({
+      where: {
+        id: documentId,
+        customerId: session.customerId,
+        deletedAt: null,
+        category: { not: DocumentCategory.INTERNAL },
+      },
+    });
+    if (!doc) {
+      throw new NotFoundException('Document not found or not accessible on this portal');
+    }
+
+    const storageDir = path.resolve(process.env.STORAGE_LOCAL_DIR || './uploads');
+    const fullPath = path.join(storageDir, path.basename(doc.storagePath));
+    if (!fs.existsSync(fullPath)) {
+      throw new NotFoundException('Stored document file missing on disk');
+    }
+
+    return { doc, fullPath };
+  }
+
+  async resolvePortalQuotationPdf(rawToken: string | undefined, quotationId: string) {
+    const session = await this.authenticatePortalSession(rawToken);
+    this.requirePortalScope(session, 'QUOTATIONS_READ');
+    const q = await this.prisma.quotation.findFirst({
+      where: {
+        id: quotationId,
+        customerId: session.customerId,
+        deletedAt: null,
+        status: { notIn: [QuotationStatus.DRAFT, QuotationStatus.PENDING_APPROVAL] },
+      },
+      select: { id: true },
+    });
+    if (!q) throw new NotFoundException('Quotation not accessible on this portal');
+    return this.financeService.generateQuotationPdf(q.id);
+  }
+
+  async resolvePortalInvoicePdf(rawToken: string | undefined, invoiceId: string) {
+    const session = await this.authenticatePortalSession(rawToken);
+    this.requirePortalScope(session, 'INVOICES_READ');
+    const inv = await this.prisma.invoice.findFirst({
+      where: {
+        id: invoiceId,
+        customerId: session.customerId,
+        deletedAt: null,
+        status: { not: InvoiceStatus.DRAFT },
+      },
+      select: { id: true },
+    });
+    if (!inv) throw new NotFoundException('Invoice not accessible on this portal');
+    return this.financeService.generateInvoicePdf(inv.id);
+  }
+
+  async resolvePortalPaymentReceiptPdf(rawToken: string | undefined, paymentId: string) {
+    const session = await this.authenticatePortalSession(rawToken);
+    this.requirePortalScope(session, 'PAYMENTS_READ');
+    const pay = await this.prisma.payment.findFirst({
+      where: { id: paymentId, customerId: session.customerId },
+      select: { id: true },
+    });
+    if (!pay) throw new NotFoundException('Payment receipt not accessible on this portal');
+    return this.financeService.generatePaymentReceiptPdf(pay.id);
+  }
+
+  async resolvePortalCertificatePdf(rawToken: string | undefined, certificateId: string) {
+    const session = await this.authenticatePortalSession(rawToken);
+    this.requirePortalScope(session, 'CERTIFICATES_READ');
+    const cert = await this.prisma.certificate.findFirst({
+      where: {
+        id: certificateId,
+        status: 'ISSUED',
+        registration: { customerId: session.customerId },
+      },
+      select: { id: true },
+    });
+    if (!cert) throw new NotFoundException('Certificate not accessible on this portal');
+    return this.trainingService.renderCertificatePdf(cert.id);
   }
 
   async updatePermittedCustomerInfo(
@@ -399,41 +511,74 @@ export class PortalService {
     },
   ) {
     const session = await this.authenticatePortalSession(rawToken);
-    const scopes = Array.isArray(session.scopesJson) ? (session.scopesJson as string[]) : [];
-    if (!scopes.includes('PROFILE_UPDATE')) {
-      throw new ForbiddenException('Portal token is not permitted to update profile fields');
-    }
+    this.requirePortalScope(session, 'PROFILE_UPDATE');
 
-    const updatedCustomer = await this.prisma.customer.update({
-      where: { id: session.customerId },
-      data: {
-        ...(body.billingPhone !== undefined ? { billingPhone: body.billingPhone.trim() } : {}),
-        ...(body.billingAddress !== undefined ? { billingAddress: body.billingAddress.trim() } : {}),
-        ...(body.billingEmail !== undefined
-          ? { billingEmail: body.billingEmail.trim().toLowerCase() }
-          : {}),
-      },
-      select: {
-        id: true,
-        customerCode: true,
-        displayName: true,
-        billingEmail: true,
-        billingPhone: true,
-        billingAddress: true,
-      },
-    });
+    const normalizedEmail = body.billingEmail !== undefined ? body.billingEmail.trim().toLowerCase() : undefined;
+    const normalizedPhone = body.billingPhone !== undefined ? body.billingPhone.trim() : undefined;
 
-    if (session.customer.companyId && (body.companyPhone || body.companyAddress)) {
-      await this.prisma.company.update({
-        where: { id: session.customer.companyId },
+    return this.prisma.$transaction(async (tx) => {
+      const updatedCustomer = await tx.customer.update({
+        where: { id: session.customerId },
         data: {
-          ...(body.companyPhone !== undefined ? { phone: body.companyPhone.trim() } : {}),
-          ...(body.companyAddress !== undefined ? { address: body.companyAddress.trim() } : {}),
+          ...(normalizedPhone !== undefined ? { billingPhone: normalizedPhone } : {}),
+          ...(body.billingAddress !== undefined ? { billingAddress: body.billingAddress.trim() } : {}),
+          ...(normalizedEmail !== undefined ? { billingEmail: normalizedEmail } : {}),
+        },
+        select: {
+          id: true,
+          customerCode: true,
+          displayName: true,
+          billingEmail: true,
+          billingPhone: true,
+          billingAddress: true,
         },
       });
-    }
 
-    return updatedCustomer;
+      if (session.customer.companyId && (body.companyPhone || body.companyAddress)) {
+        await tx.company.update({
+          where: { id: session.customer.companyId },
+          data: {
+            ...(body.companyPhone !== undefined ? { phone: body.companyPhone.trim() } : {}),
+            ...(body.companyAddress !== undefined ? { address: body.companyAddress.trim() } : {}),
+          },
+        });
+      }
+
+      const targetContactId = session.contactId || session.customer.contactId;
+      if (targetContactId && (normalizedEmail !== undefined || normalizedPhone !== undefined)) {
+        await tx.contact.update({
+          where: { id: targetContactId },
+          data: {
+            ...(normalizedEmail !== undefined ? { email: normalizedEmail } : {}),
+            ...(normalizedPhone !== undefined ? { phone: normalizedPhone } : {}),
+          },
+        });
+      }
+
+      if (session.customer.identity?.id && (normalizedEmail !== undefined || normalizedPhone !== undefined)) {
+        await tx.customerIdentity.update({
+          where: { id: session.customer.identity.id },
+          data: {
+            ...(normalizedEmail !== undefined ? { primaryEmail: normalizedEmail } : {}),
+            ...(normalizedPhone !== undefined ? { primaryPhone: normalizedPhone } : {}),
+          },
+        });
+        if (normalizedEmail) {
+          await tx.customerIdentityPoint.upsert({
+            where: { pointType_normalizedValue: { pointType: 'EMAIL', normalizedValue: normalizedEmail } },
+            update: { identityId: session.customer.identity.id },
+            create: {
+              identityId: session.customer.identity.id,
+              pointType: 'EMAIL',
+              rawValue: normalizedEmail,
+              normalizedValue: normalizedEmail,
+            },
+          });
+        }
+      }
+
+      return updatedCustomer;
+    });
   }
 
   async submitPortalAppointmentRequest(
@@ -446,13 +591,23 @@ export class PortalService {
     },
   ) {
     const session = await this.authenticatePortalSession(rawToken);
+    this.requirePortalScope(session, 'APPOINTMENTS_REQUEST');
     if (!body.message?.trim()) {
       throw new BadRequestException('Appointment message is required');
     }
+    let preferredDate: Date | null = null;
+    if (body.preferredDate) {
+      const parsed = new Date(body.preferredDate);
+      if (Number.isNaN(parsed.getTime())) {
+        throw new BadRequestException('Invalid preferredDate format');
+      }
+      preferredDate = parsed;
+    }
 
-    const year = new Date().getFullYear();
-    const count = await this.prisma.appointmentRequest.count();
-    const reference = `RDV-${year}-${String(count + 1).padStart(4, '0')}-${Math.floor(100 + Math.random() * 900)}`;
+    const reference = await this.prisma.nextDocumentReference(
+      'RDV',
+      () => this.prisma.appointmentRequest.count(),
+    );
 
     const req = await this.prisma.appointmentRequest.create({
       data: {
@@ -465,7 +620,7 @@ export class PortalService {
         phone: body.phone || session.customer.billingPhone || '+212522247210',
         customerMessage: body.message.trim(),
         requestedType: body.requestedType || 'TRAINING',
-        preferredDate: body.preferredDate ? new Date(body.preferredDate) : null,
+        preferredDate,
         assignedEmployeeId: session.customer.accountManagerId || null,
         status: AppointmentLifecycleStatus.PENDING_REVIEW,
       },
@@ -496,6 +651,7 @@ export class PortalService {
     body: { subject: string; description: string; category?: string },
   ) {
     const session = await this.authenticatePortalSession(rawToken);
+    this.requirePortalScope(session, 'SUPPORT_TICKETS');
     const created = await this.supportService.createTicket({
       customerId: session.customerId,
       email: session.email,
@@ -524,6 +680,7 @@ export class PortalService {
     content: string,
   ) {
     const session = await this.authenticatePortalSession(rawToken);
+    this.requirePortalScope(session, 'SUPPORT_TICKETS');
     if (!content?.trim()) {
       throw new BadRequestException('Reply content is required');
     }
@@ -587,8 +744,8 @@ export class PortalController {
   @RequirePermissions('portal:manage')
   @Post('admin/tokens')
   @ApiOperation({ summary: 'Issue scoped SHA-256 hashed Customer Portal access token' })
-  issueToken(@Body() body: Record<string, any>, @CurrentUser() user: AuthenticatedUser) {
-    return this.portalService.issuePortalAccessToken(body as any, user);
+  issueToken(@Body() body: IssuePortalTokenDto, @CurrentUser() user: AuthenticatedUser) {
+    return this.portalService.issuePortalAccessToken(body, user);
   }
 
   @ApiBearerAuth()
@@ -606,37 +763,118 @@ export class PortalController {
   @ApiOperation({ summary: 'Isolated Customer Portal overview (zero internal notes or cross-tenant leakage)' })
   getOverview(
     @Headers('x-portal-token') portalToken: string | undefined,
-    @Query('token') queryToken: string | undefined,
     @Ip() ip: string,
   ) {
-    return this.portalService.getPortalDashboard(portalToken || queryToken, ip);
+    return this.portalService.getPortalDashboard(portalToken, ip);
+  }
+
+  @Public()
+  @Get('documents/:id/download')
+  @ApiOperation({ summary: 'Download a customer-shared portal document scoped by x-portal-token' })
+  async downloadPortalDocument(
+    @Headers('x-portal-token') portalToken: string | undefined,
+    @Param('id') id: string,
+    @Res() res: Response,
+  ) {
+    const { doc, fullPath } = await this.portalService.resolvePortalDocumentDownload(portalToken, id);
+    res.setHeader('Content-Type', doc.mimeType || 'application/octet-stream');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="${path.basename(doc.filename).replace(/["\r\n]/g, '')}"`,
+    );
+    const stream = fs.createReadStream(fullPath);
+    stream.on('error', () => {
+      if (!res.headersSent) {
+        res.status(500).json({ success: false, data: null, error: { code: 'HTTP_500', message: 'Failed to stream portal document' } });
+      } else {
+        res.destroy();
+      }
+    });
+    stream.pipe(res);
+  }
+
+  @Public()
+  @Get('quotations/:id/pdf')
+  async downloadPortalQuotationPdf(
+    @Headers('x-portal-token') portalToken: string | undefined,
+    @Param('id') id: string,
+    @Res() res: Response,
+  ) {
+    const { filename, buffer } = await this.portalService.resolvePortalQuotationPdf(portalToken, id);
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Disposition', `attachment; filename="${path.basename(filename)}"`);
+    res.send(buffer);
+  }
+
+  @Public()
+  @Get('invoices/:id/pdf')
+  async downloadPortalInvoicePdf(
+    @Headers('x-portal-token') portalToken: string | undefined,
+    @Param('id') id: string,
+    @Res() res: Response,
+  ) {
+    const { filename, buffer } = await this.portalService.resolvePortalInvoicePdf(portalToken, id);
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Disposition', `attachment; filename="${path.basename(filename)}"`);
+    res.send(buffer);
+  }
+
+  @Public()
+  @Get('payments/:id/receipt-pdf')
+  async downloadPortalReceiptPdf(
+    @Headers('x-portal-token') portalToken: string | undefined,
+    @Param('id') id: string,
+    @Res() res: Response,
+  ) {
+    const { filename, buffer } = await this.portalService.resolvePortalPaymentReceiptPdf(portalToken, id);
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Disposition', `attachment; filename="${path.basename(filename)}"`);
+    res.send(buffer);
+  }
+
+  @Public()
+  @Get('certificates/:id/pdf')
+  async downloadPortalCertificatePdf(
+    @Headers('x-portal-token') portalToken: string | undefined,
+    @Param('id') id: string,
+    @Res() res: Response,
+  ) {
+    const { certificateNumber, pdfBuffer } = await this.portalService.resolvePortalCertificatePdf(portalToken, id);
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Disposition', `attachment; filename="${path.basename(certificateNumber)}.pdf"`);
+    res.send(pdfBuffer);
   }
 
   @Public()
   @Patch('me')
   updateProfile(
     @Headers('x-portal-token') portalToken: string | undefined,
-    @Body() body: Record<string, any>,
+    @Body() body: UpdatePortalProfileDto,
   ) {
-    return this.portalService.updatePermittedCustomerInfo(portalToken, body as any);
+    return this.portalService.updatePermittedCustomerInfo(portalToken, body);
   }
 
   @Public()
   @Post('appointments')
   requestAppointment(
     @Headers('x-portal-token') portalToken: string | undefined,
-    @Body() body: Record<string, any>,
+    @Body() body: PortalAppointmentRequestDto,
   ) {
-    return this.portalService.submitPortalAppointmentRequest(portalToken, body as any);
+    return this.portalService.submitPortalAppointmentRequest(portalToken, body);
   }
 
   @Public()
   @Post('tickets')
   submitTicket(
     @Headers('x-portal-token') portalToken: string | undefined,
-    @Body() body: Record<string, any>,
+    @Body() body: PortalSupportTicketDto,
   ) {
-    return this.portalService.submitPortalSupportTicket(portalToken, body as any);
+    return this.portalService.submitPortalSupportTicket(portalToken, body);
   }
 
   @Public()
@@ -644,14 +882,14 @@ export class PortalController {
   replyTicket(
     @Headers('x-portal-token') portalToken: string | undefined,
     @Param('id') id: string,
-    @Body() body: { content: string },
+    @Body() body: PortalTicketReplyDto,
   ) {
-    return this.portalService.replyPortalSupportTicket(portalToken, id, body?.content);
+    return this.portalService.replyPortalSupportTicket(portalToken, id, body.content);
   }
 }
 
 @Module({
-  imports: [SupportModule, LifecycleModule],
+  imports: [SupportModule, LifecycleModule, FinanceModule, TrainingModule],
   controllers: [PortalController],
   providers: [PortalService],
   exports: [PortalService],

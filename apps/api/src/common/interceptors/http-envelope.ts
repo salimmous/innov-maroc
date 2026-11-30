@@ -104,14 +104,40 @@ export class EnvelopeAndAuditInterceptor implements NestInterceptor {
     );
   }
 
-  private redactSecrets(input: unknown): Record<string, unknown> {
-    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+  private redactSecrets(input: unknown, depth = 0): Record<string, unknown> {
+    if (!input || typeof input !== 'object' || Array.isArray(input) || depth > 8) {
       return {};
     }
-    const sensitive = /password|secret|token|key|authorization|totp|code/i;
+    const sensitive =
+      /password|secret|token|key|authorization|totp|passcode|verificationcode|secretcode|accesscode|authcode|credential|cookie|apikey/i;
+    const piiFields = /^(?:phone|whatsappphone|billingphone|billingaddress|address|cin|rib|nationalid)$/i;
+    const emailFields = /^(?:email|billingemail|subjectemail|contactemail|recipientemail)$/i;
+    const maskEmail = (val: unknown): unknown => {
+      if (typeof val !== 'string' || !val.includes('@')) return '[REDACTED_PII]';
+      const [local, domain] = val.split('@');
+      return `${local.slice(0, 1)}***@${domain}`;
+    };
+    const redactEntry = (key: string, val: unknown, level: number): unknown => {
+      if (sensitive.test(key)) return '[REDACTED]';
+      if (piiFields.test(key)) return '[REDACTED_PII]';
+      if (emailFields.test(key)) return maskEmail(val);
+      return redactValue(val, level);
+    };
+    const redactValue = (val: unknown, level: number): unknown => {
+      if (level > 8 || val === null || val === undefined) return val;
+      if (Array.isArray(val)) return val.map((item) => redactValue(item, level + 1));
+      if (typeof val === 'object') {
+        const nested: Record<string, unknown> = {};
+        for (const [nk, nv] of Object.entries(val as Record<string, unknown>)) {
+          nested[nk] = redactEntry(nk, nv, level + 1);
+        }
+        return nested;
+      }
+      return val;
+    };
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(input as Record<string, unknown>)) {
-      out[k] = sensitive.test(k) ? '[REDACTED]' : v;
+      out[k] = redactEntry(k, v, depth + 1);
     }
     return out;
   }

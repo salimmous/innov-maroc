@@ -212,6 +212,7 @@ export default function CrmEnterprisePage() {
       );
       queryClient.invalidateQueries({ queryKey: ['crm-leads'] });
     },
+    onError: (err) => setFeedback((err as Error).message),
   });
 
   const convertLeadMutation = useMutation({
@@ -228,6 +229,7 @@ export default function CrmEnterprisePage() {
       queryClient.invalidateQueries({ queryKey: ['crm-customers'] });
       queryClient.invalidateQueries({ queryKey: ['crm-opportunities'] });
     },
+    onError: (err) => setFeedback((err as Error).message),
   });
 
   const bulkStatusMutation = useMutation({
@@ -241,6 +243,7 @@ export default function CrmEnterprisePage() {
       setSelectedLeadIds([]);
       queryClient.invalidateQueries({ queryKey: ['crm-leads'] });
     },
+    onError: (err) => setFeedback((err as Error).message),
   });
 
   const mergeMutation = useMutation({
@@ -255,6 +258,7 @@ export default function CrmEnterprisePage() {
       setFeedback('Fusion des prospects effectuee avec conservation integrale de l historique.');
       queryClient.invalidateQueries({ queryKey: ['crm-leads'] });
     },
+    onError: (err) => setFeedback((err as Error).message),
   });
 
   const importCsvMutation = useMutation({
@@ -270,6 +274,7 @@ export default function CrmEnterprisePage() {
       );
       queryClient.invalidateQueries({ queryKey: ['crm-leads'] });
     },
+    onError: (err) => setFeedback((err as Error).message),
   });
 
   const createCompanyMutation = useMutation({
@@ -284,6 +289,7 @@ export default function CrmEnterprisePage() {
       queryClient.invalidateQueries({ queryKey: ['crm-companies'] });
       queryClient.invalidateQueries({ queryKey: ['crm-customers'] });
     },
+    onError: (err) => setFeedback((err as Error).message),
   });
 
   const createContactMutation = useMutation({
@@ -297,6 +303,7 @@ export default function CrmEnterprisePage() {
       setFeedback('Contact professionnel cree dans l annuaire CRM.');
       queryClient.invalidateQueries({ queryKey: ['crm-contacts'] });
     },
+    onError: (err) => setFeedback((err as Error).message),
   });
 
   const createOppMutation = useMutation({
@@ -317,17 +324,22 @@ export default function CrmEnterprisePage() {
       setFeedback(`Opportunite ${res.data.reference} ouverte.`);
       queryClient.invalidateQueries({ queryKey: ['crm-opportunities'] });
     },
+    onError: (err) => setFeedback((err as Error).message),
   });
 
   const handleExportCsv = async () => {
-    const res = await apiFetch<{ filename: string; csv: string }>('/crm/leads/export-csv');
-    const blob = new Blob([res.data.csv], { type: 'text/csv;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = res.data.filename;
-    a.click();
-    URL.revokeObjectURL(url);
+    try {
+      const res = await apiFetch<{ filename: string; csv: string }>('/crm/leads/export-csv');
+      const blob = new Blob([res.data.csv], { type: 'text/csv;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = res.data.filename;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setFeedback(`Erreur export CSV: ${(err as Error).message}`);
+    }
   };
 
   const allCategories = (taxonomyQuery.data?.data || []).flatMap((p: any) =>

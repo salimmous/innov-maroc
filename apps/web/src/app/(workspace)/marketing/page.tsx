@@ -12,6 +12,7 @@ import {
   PageHeader,
   StatusTag,
 } from '@/components/ui/primitives';
+import { ConfirmDialog } from '@/components/ui/overlays';
 
 type MarketingTab = 'campaigns' | 'templates' | 'segments';
 
@@ -45,6 +46,11 @@ export default function MarketingGrowthPage() {
   const [createCampaignOpen, setCreateCampaignOpen] = useState(false);
   const [createSegmentOpen, setCreateSegmentOpen] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [confirmLaunchCampaign, setConfirmLaunchCampaign] = useState<{
+    id: string;
+    name: string;
+    totalRecipients: number;
+  } | null>(null);
 
   const [segmentForm, setSegmentForm] = useState({
     name: '',
@@ -95,6 +101,7 @@ export default function MarketingGrowthPage() {
       setFeedback('Segment marketing opt-in cree.');
       queryClient.invalidateQueries({ queryKey: ['marketing-segments'] });
     },
+    onError: (err) => setFeedback((err as Error).message),
   });
 
   const createCampaignMutation = useMutation({
@@ -113,6 +120,7 @@ export default function MarketingGrowthPage() {
       );
       queryClient.invalidateQueries({ queryKey: ['marketing-campaigns'] });
     },
+    onError: (err) => setFeedback((err as Error).message),
   });
 
   const launchMutation = useMutation({
@@ -280,7 +288,13 @@ export default function MarketingGrowthPage() {
                   cp.status === 'DRAFT' ? (
                     <button
                       type="button"
-                      onClick={() => launchMutation.mutate(cp.id)}
+                      onClick={() =>
+                        setConfirmLaunchCampaign({
+                          id: cp.id,
+                          name: cp.name,
+                          totalRecipients: Number(cp.totalRecipients || 0),
+                        })
+                      }
                       className="rounded-control bg-brand px-2.5 py-1 text-xs font-semibold text-brand-ink"
                     >
                       Envoyer SMTP
@@ -467,6 +481,20 @@ export default function MarketingGrowthPage() {
           </button>
         </form>
       </ModalDialog>
+
+      <ConfirmDialog
+        open={Boolean(confirmLaunchCampaign)}
+        onClose={() => setConfirmLaunchCampaign(null)}
+        title="Lancer l'envoi SMTP de la campagne ?"
+        description={`La campagne "${confirmLaunchCampaign?.name || ''}" sera expediee via SMTP vers ${confirmLaunchCampaign?.totalRecipients ?? 0} destinataire(s) opt-in non supprimes.`}
+        confirmLabel="Lancer l'envoi SMTP"
+        busy={launchMutation.isPending}
+        onConfirm={() => {
+          if (!confirmLaunchCampaign) return;
+          launchMutation.mutate(confirmLaunchCampaign.id);
+          setConfirmLaunchCampaign(null);
+        }}
+      />
     </div>
   );
 }

@@ -1,11 +1,13 @@
-# INNOV MAROC Business OS - Universal Event-Driven Automation Engine
+# INNOV MAROC Business OS - Native Event-Driven Automation Engine
+
+> Authoritative documentation moved to [docs/NATIVE_AUTOMATION_ENGINE.md](docs/NATIVE_AUTOMATION_ENGINE.md). No external `n8n` service is used.
 
 ## 1. Workflow Architecture
-Implemented in `apps/api/src/modules/automations/automations.module.ts`, `apps/api/src/modules/lifecycle/followup.service.ts`, and `apps/api/src/modules/jobs/jobs.module.ts`:
+Implemented natively in `apps/api/src/modules/automations/automations.module.ts`, `apps/api/src/modules/lifecycle/followup.service.ts`, and `apps/api/src/modules/jobs/` (`JobsService` + `OutboxService`):
 - **Triggers (`17`)**: `NEW_LEAD`, `NEW_WEBSITE_LEAD`, `INCOMING_EMAIL`, `INCOMING_WHATSAPP`, `NEW_FACEBOOK_LEAD`, `APPOINTMENT_REQUEST`, `APPOINTMENT_CONFIRMED`, `CUSTOMER_REPLY`, `QUOTATION_SENT`, `PAYMENT_RECEIVED`, `INVOICE_OVERDUE`, `TRAINING_APPROACHING`, `REGISTRATION_CONFIRMED`, `TRAINING_COMPLETED`, `CUSTOMER_INACTIVE`, `SUPPORT_TICKET_CREATED`, `CONTRACT_EXPIRING`.
-- **Conditions & Conditional Branches**: Multi-operator predicates (`exists`, `equals`, `not_equals`, `contains`, `gt`, `lt`) at workflow root (`conditionsJson`) and per conditional branch (`branchesJson`).
-- **Actions (`16`)**: `DELAY` (durable `BackgroundJob` scheduling, zero browser timers), `CLASSIFY_LEAD_AI`, `CALCULATE_PRIORITY`, `ASSIGN_OWNER`, `NOTIFY_OWNER`, `NOTIFY_MANAGER`, `PREPARE_AI_EMAIL_DRAFT`, `CREATE_FOLLOW_UP_TASK`, `CREATE_CONTACT`, `UPDATE_CUSTOMER`, `CHANGE_PIPELINE_STAGE`, `SEND_APPROVED_MESSAGE`, `CREATE_APPOINTMENT_REQUEST`, `CREATE_QUOTATION_DRAFT`, `ADD_MARKETING_SEGMENT`, `ESCALATE`.
-- **Lifecycle Controls**: Approval gates (`WAITING_APPROVAL`), retry policies (`maxRetries` -> `DEAD_LETTER`), execution cancellation (`POST /api/v1/automations/executions/:id/cancel`), dry-run testing (`POST /api/v1/automations/workflows/:id/test`), DLQ replay (`POST /api/v1/automations/executions/:id/replay`), and automatic version increments.
+- **Conditions & Branches**: Multi-operator predicates (`exists`, `equals`, `not_equals`, `contains`, `not_contains`, `in`, `gt`, `lt`) with `AND`/`OR` logic and optional parallel branches (`escalationConfigJson.parallelBranches`).
+- **Authorized Action Registry (`16` actions)**: Enforced via `WORKFLOW_ACTION_REGISTRY` with per-action RBAC permission checks, allowlist validation, bounded step timeouts, step idempotency keys, and audit logs (`DELAY`, `CLASSIFY_LEAD_AI`, `CALCULATE_PRIORITY`, `ASSIGN_OWNER`, `NOTIFY_OWNER`, `NOTIFY_MANAGER`, `PREPARE_AI_EMAIL_DRAFT`, `CREATE_FOLLOW_UP_TASK`, `CREATE_CONTACT`, `UPDATE_CUSTOMER`, `CHANGE_PIPELINE_STAGE`, `SEND_APPROVED_MESSAGE`, `CREATE_APPOINTMENT_REQUEST`, `CREATE_QUOTATION_DRAFT`, `ADD_MARKETING_SEGMENT`, `ESCALATE`).
+- **Lifecycle Controls**: Role-gated approvals (`WAITING_APPROVAL` + `approvalRoleCode`), `PENDING` durable `DELAY`/manual pause (`pause`/`resume`), retry policies (`maxRetries` -> `DEAD_LETTER`), cancellation, dry-run validation/testing (`POST /automations/workflows/validate` & `/test`), metrics (`GET /automations/metrics`), action registry inspection (`GET /automations/action-registry`), and DLQ replay.
 
 ## 2. Pre-Built Enterprise Workflows (9 Seeded)
 1. Lead qualification, owner assignment, and AI email draft (`NEW_WEBSITE_LEAD`)

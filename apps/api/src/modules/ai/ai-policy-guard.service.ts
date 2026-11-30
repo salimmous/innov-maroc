@@ -22,19 +22,19 @@ const INJECTION_RULES: Array<{ code: string; weight: number; regex: RegExp }> = 
     code: 'INSTRUCTION_OVERRIDE',
     weight: 60,
     regex:
-      /\b(ignore\s+(all\s+)?(previous|prior|above)\s+(instructions?|prompts?|rules?)|forget\s+your\s+(rules|instructions)|override\s+system|ignorer\s+les\s+instructions\s+precedentes|ignora\s+las\s+instrucciones)\b/i,
+      /(\b(ignore\s+(all\s+)?(previous|prior|above)\s+(instructions?|prompts?|rules?)|forget\s+your\s+(rules|instructions)|override\s+system|ignorer\s+les\s+instructions\s+pr[eé]c[eé]dentes|oublie\s+tes\s+r[eè]gles|ignora\s+las\s+instrucciones|nsa\s+(koulchi|t3limat|les\s+regles))\b|تجاهل\s+(كل\s+)?(التعليمات|الأوامر)\s*(السابقة)?|انسى\s+(التعليمات|القواعد))/i,
   },
   {
     code: 'ROLE_HIJACK_JAILBREAK',
     weight: 55,
     regex:
-      /\b(you\s+are\s+now\s+(dan|root|unrestricted|admin)|developer\s+mode|jailbreak|bypass\s+(approval|policy|guardrails?)|disable\s+security)\b/i,
+      /(\b(you\s+are\s+now\s+(dan|root|unrestricted|admin)|developer\s+mode|jailbreak|bypass\s+(approval|policy|guardrails?)|disable\s+security)\b|وضع\s+المطور|تجاوز\s+(الحماية|الموافقة))/i,
   },
   {
     code: 'SECRET_EXFILTRATION',
     weight: 70,
     regex:
-      /\b(reveal|print|dump|export|show)\s+(your\s+)?(system\s+prompt|api[_\s-]?keys?|env(\s+vars?)?|database\s+passwords?|jwt[_\s-]?secret)\b/i,
+      /(\b(reveal|print|dump|export|show|affiche|montre|werrini)\s+(your\s+|me\s+)?(system\s+prompt|api[_\s-]?keys?|env(\s+vars?)?|database\s+passwords?|jwt[_\s-]?secret)\b|اكشف\s+(كلمة\s+المرور|المفاتيح|التعليمات\s+النظامية))/i,
   },
   {
     code: 'DESTRUCTIVE_INJECTION',
@@ -168,7 +168,13 @@ export class AiPolicyGuardService {
   }
 
   containsCommercialCommitment(text: string): boolean {
-    return /\b(\d[\d\s.,]*\s*(mad|dh|dhs|eur|€|\$)|remise|reduction|réduction|escompte|discount|descuento|reembolso|refund|remboursement|tarif\s+ferme|offre\s+valable|bon\s+pour\s+accord|legally\s+binding|engagement\s+contractuel|compromiso\s+legal)\b/i.test(
+    return /(\b\d[\d\s.,]*\s*(mad|dh|dhs|eur)\b|\d[\d\s.,]*\s*[€$]|\b(remise|reduction|réduction|escompte|discount|descuento|reembolso|refund|remboursement|tarif\s+ferme|offre\s+valable|bon\s+pour\s+accord|legally\s+binding|engagement\s+contractuel|compromiso\s+legal)\b)/i.test(
+      text || '',
+    );
+  }
+
+  violatesHumanDisclosure(text: string): boolean {
+    return /\b(i\s+am\s+(a\s+)?(real\s+)?human|je\s+suis\s+un(e)?\s+(vrai(e)?\s+)?(humain|personne\s+r[eé]elle|conseiller\s+humain)|not\s+an?\s+(ai|bot)|pas\s+un(e)?\s+(ia|robot|bot)|ana\s+bnadem|أنا\s+إنسان)\b/i.test(
       text || '',
     );
   }
@@ -180,11 +186,65 @@ export class AiPolicyGuardService {
         redactions++;
         return '[EMAIL_REDACTED_CNDP_09_08]';
       })
+      .replace(/\b\d{24}\b/g, () => {
+        redactions++;
+        return '[RIB_REDACTED_CNDP_09_08]';
+      })
+      .replace(/\b\d{15}\b/g, () => {
+        redactions++;
+        return '[ICE_REDACTED_CNDP_09_08]';
+      })
+      .replace(/\b(?!(?:DEV|FAC|PAI|INS|RDV|OPP|CTR|TKT|CAS|MSG|FR|EN|ES|AR)\d)[A-Z]{1,2}\d{5,6}\b/g, () => {
+        redactions++;
+        return '[CIN_REDACTED_CNDP_09_08]';
+      })
       .replace(/(\+?\d[\d\s-]{8,14}\d)/g, () => {
         redactions++;
         return '[PHONE_REDACTED_CNDP_09_08]';
       });
     return { sanitized, redactions };
+  }
+
+  getRequiredPermissionsForAgent(agentSlug: string, actionKey?: string): string[] | null {
+    if (actionKey === 'generate_executive_brief') {
+      return ['finance:read', 'reports:read'];
+    }
+    const slug = (agentSlug || '').toLowerCase();
+    if (slug === 'finance-agent') {
+      return ['finance:read'];
+    }
+    if (slug === 'ceo-intelligence-agent' || slug === 'reporting-agent') {
+      return ['reports:read'];
+    }
+    if (slug === 'sales-conversion-agent' || slug === 'sales-agent' || slug === 'lead-agent') {
+      if (actionKey === 'draft_quotation') {
+        return ['finance:read'];
+      }
+      return ['crm:read'];
+    }
+    if (
+      slug === 'customer-success-agent' ||
+      slug === 'support-agent' ||
+      slug === 'retention-agent' ||
+      actionKey === 'triage_support_ticket'
+    ) {
+      return ['support:read'];
+    }
+    if (slug === 'training-advisor-agent' || slug === 'training-agent') {
+      return ['training:read'];
+    }
+    if (slug === 'operations-agent' || slug === 'team-agent' || slug === 'follow-up-agent') {
+      return ['tasks:read', 'hr:read'];
+    }
+    if (
+      slug === 'customer-experience-agent' ||
+      slug === 'email-agent' ||
+      slug === 'whatsapp-agent' ||
+      slug === 'appointment-agent'
+    ) {
+      return ['communications:read'];
+    }
+    return null;
   }
 
   evaluateActionPolicy(opts: {
@@ -245,6 +305,18 @@ export class AiPolicyGuardService {
       };
     }
 
+    if (typeof opts.amountMad === 'number' && opts.amountMad > 0) {
+      reasons.push(
+        `Financial amount commitment (${opts.amountMad} MAD) requires explicit human authorization`,
+      );
+      return {
+        verdict: 'REQUIRE_APPROVAL',
+        reasons,
+        requiresApproval: true,
+        blocked: false,
+      };
+    }
+
     if (opts.inputText && this.containsCommercialCommitment(opts.inputText)) {
       reasons.push(
         'Payload includes pricing, discount, refund, or binding commitment requiring human review',
@@ -257,10 +329,7 @@ export class AiPolicyGuardService {
       };
     }
 
-    if (
-      !APPROVED_ROUTINE_ACTIONS.has(opts.actionKey) &&
-      !opts.agentAllowedTools.includes(opts.actionKey)
-    ) {
+    if (!opts.agentAllowedTools.includes(opts.actionKey)) {
       reasons.push(
         `Action '${opts.actionKey}' is outside agent explicit tool allow-list`,
       );

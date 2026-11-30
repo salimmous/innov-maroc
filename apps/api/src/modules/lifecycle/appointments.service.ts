@@ -2,6 +2,7 @@ import {
   BadRequestException,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import {
@@ -9,11 +10,13 @@ import {
   AppointmentLifecycleStatus,
   PriorityLevel,
   Prisma,
+  SessionStatus,
   TaskType,
 } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { IdentityService } from './identity.service';
 import { FollowUpService } from './followup.service';
+import { OutboxService } from '../jobs/jobs.module';
 
 @Injectable()
 export class AppointmentsService {
@@ -21,37 +24,68 @@ export class AppointmentsService {
     private readonly prisma: PrismaService,
     private readonly identityService: IdentityService,
     private readonly followUpService: FollowUpService,
+    @Optional() private readonly outbox?: OutboxService,
   ) {}
 
   private async nextCode(prefix: string, countFn: () => Promise<number>): Promise<string> {
-    const year = new Date().getFullYear();
-    const count = await countFn();
-    const rand = Math.floor(100 + Math.random() * 900);
-    return `${prefix}-${year}-${String(count + 1).padStart(4, '0')}-${rand}`;
+    return this.prisma.nextDocumentReference(prefix, countFn);
+  }
+
+  private casablancaHourToUtcDate(day: Date, casaHour: number): Date {
+    // Africa/Casablanca runs at UTC+1 year-round (standard WET/WEST +01:00)
+    // Derive exact timezone offset dynamically via Intl so Ramadan changes also map accurately
+    const probeUtc = new Date(Date.UTC(day.getUTCFullYear(), day.getUTCMonth(), day.getUTCDate(), casaHour, 0, 0));
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'Africa/Casablanca',
+      hour: '2-digit',
+      hourCycle: 'h23',
+    }).formatToParts(probeUtc);
+    const localHourAtProbe = Number(parts.find((p) => p.type === 'hour')?.value ?? casaHour);
+    const offsetHours = localHourAtProbe - casaHour;
+    return new Date(probeUtc.getTime() - offsetHours * 3600 * 1000);
   }
 
   /**
    * Computes conflict-free 1-hour business slots in Africa/Casablanca working hours (09:00-17:00)
-   * against existing Appointments and TrainingSessions for the given employee.
+   * against existing Appointments and Trainer TrainingSessions for the given employee.
    */
   async checkEmployeeAvailability(employeeUserId: string, fromDate?: string) {
     const base = fromDate ? new Date(fromDate) : new Date(Date.now() + 24 * 3600 * 1000);
     const windowEnd = new Date(base.getTime() + 7 * 24 * 3600 * 1000);
 
-    const existingAppointments = await this.prisma.appointment.findMany({
-      where: {
-        organizerId: employeeUserId,
-        status: {
-          in: [
-            AppointmentLifecycleStatus.PROPOSED,
-            AppointmentLifecycleStatus.CONFIRMED,
-            AppointmentLifecycleStatus.RESCHEDULED,
-          ],
+    const [existingAppointments, empUser] = await Promise.all([
+      this.prisma.appointment.findMany({
+        where: {
+          organizerId: employeeUserId,
+          status: {
+            in: [
+              AppointmentLifecycleStatus.PROPOSED,
+              AppointmentLifecycleStatus.CONFIRMED,
+              AppointmentLifecycleStatus.RESCHEDULED,
+            ],
+          },
+          scheduledStartAt: { gte: base, lte: windowEnd },
         },
-        scheduledStartAt: { gte: base, lte: windowEnd },
-      },
-      select: { scheduledStartAt: true, scheduledEndAt: true },
-    });
+        select: { scheduledStartAt: true, scheduledEndAt: true },
+      }),
+      this.prisma.user.findUnique({
+        where: { id: employeeUserId },
+        select: { email: true },
+      }),
+    ]);
+
+    const trainerSessions = empUser?.email
+      ? await this.prisma.trainingSession.findMany({
+          where: {
+            deletedAt: null,
+            status: { not: SessionStatus.CANCELLED },
+            trainer: { email: { equals: empUser.email, mode: 'insensitive' }, deletedAt: null },
+            startDate: { lte: windowEnd },
+            endDate: { gte: base },
+          },
+          select: { startDate: true, endDate: true },
+        })
+      : [];
 
     const slots: Array<{ startIso: string; endIso: string; labelFr: string }> = [];
     const candidateHours = [10, 14, 16];
@@ -59,22 +93,23 @@ export class AppointmentsService {
     for (let dayOffset = 0; dayOffset < 5 && slots.length < 4; dayOffset++) {
       const day = new Date(base.getTime() + dayOffset * 24 * 3600 * 1000);
       const dow = day.getUTCDay();
-      if (dow === 0 || dow === 6) continue; // Skip Saturday/Sunday
+      if (dow === 0 || dow === 6) continue;
 
       for (const hour of candidateHours) {
         if (slots.length >= 4) break;
-        const start = new Date(
-          Date.UTC(day.getUTCFullYear(), day.getUTCMonth(), day.getUTCDate(), hour, 0, 0),
-        );
+        const start = this.casablancaHourToUtcDate(day, hour);
         const end = new Date(start.getTime() + 60 * 60 * 1000);
         if (start.getTime() <= Date.now()) continue;
 
-        const overlaps = existingAppointments.some((apt) => {
+        const overlapsApt = existingAppointments.some((apt) => {
           if (!apt.scheduledStartAt || !apt.scheduledEndAt) return false;
           return start < apt.scheduledEndAt && end > apt.scheduledStartAt;
         });
+        const overlapsSession = trainerSessions.some(
+          (ses) => start <= ses.endDate && end >= ses.startDate,
+        );
 
-        if (!overlaps) {
+        if (!overlapsApt && !overlapsSession) {
           slots.push({
             startIso: start.toISOString(),
             endIso: end.toISOString(),
@@ -205,9 +240,6 @@ export class AppointmentsService {
       );
     }
 
-    const apt = await this.prisma.appointment.findUnique({ where: { id: appointmentId } });
-    if (!apt) throw new NotFoundException('Appointment not found');
-
     const start = new Date(input.scheduledStartAt);
     if (Number.isNaN(start.getTime())) {
       throw new BadRequestException('Invalid scheduledStartAt timestamp');
@@ -215,61 +247,108 @@ export class AppointmentsService {
     const end = input.scheduledEndAt
       ? new Date(input.scheduledEndAt)
       : new Date(start.getTime() + 60 * 60 * 1000);
-
-    const updated = await this.prisma.appointment.update({
-      where: { id: apt.id },
-      data: {
-        status: AppointmentLifecycleStatus.CONFIRMED,
-        scheduledStartAt: start,
-        scheduledEndAt: end,
-        confirmedAt: new Date(),
-        ...(input.locationOrLink ? { locationOrLink: input.locationOrLink } : {}),
-        ...(input.notes ? { meetingNotes: input.notes } : {}),
-      },
-      include: { organizer: { select: { id: true, firstName: true, lastName: true } } },
-    });
-
-    if (apt.requestId) {
-      await this.prisma.appointmentRequest.update({
-        where: { id: apt.requestId },
-        data: { status: AppointmentLifecycleStatus.CONFIRMED },
-      });
+    if (end <= start) {
+      throw new BadRequestException('scheduledEndAt must be after scheduledStartAt');
     }
 
-    // Stop pending slot-confirmation follow-ups since customer agreed to a slot
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const apt = await tx.appointment.findUnique({ where: { id: appointmentId } });
+      if (!apt) throw new NotFoundException('Appointment not found');
+
+      if (apt.organizerId) {
+        const conflict = await tx.appointment.findFirst({
+          where: {
+            id: { not: apt.id },
+            organizerId: apt.organizerId,
+            status: { in: [AppointmentLifecycleStatus.CONFIRMED, AppointmentLifecycleStatus.RESCHEDULED] },
+            scheduledStartAt: { lt: end },
+            scheduledEndAt: { gt: start },
+          },
+          select: { reference: true },
+        });
+        if (conflict) {
+          throw new BadRequestException(
+            `Organizer already has overlapping confirmed appointment ${conflict.reference}`,
+          );
+        }
+      }
+
+      const saved = await tx.appointment.update({
+        where: { id: apt.id },
+        data: {
+          status: AppointmentLifecycleStatus.CONFIRMED,
+          scheduledStartAt: start,
+          scheduledEndAt: end,
+          confirmedAt: new Date(),
+          ...(input.locationOrLink ? { locationOrLink: input.locationOrLink } : {}),
+          ...(input.notes ? { meetingNotes: input.notes } : {}),
+        },
+        include: { organizer: { select: { id: true, firstName: true, lastName: true } } },
+      });
+
+      if (apt.requestId) {
+        await tx.appointmentRequest.update({
+          where: { id: apt.requestId },
+          data: { status: AppointmentLifecycleStatus.CONFIRMED },
+        });
+      }
+
+      await tx.task.create({
+        data: {
+          title: `Preparation RDV confirme : ${saved.title}`,
+          description: `Date convenue : ${start.toISOString()} (${saved.locationOrLink})`,
+          taskType: TaskType.MEETING,
+          priority: PriorityLevel.HIGH,
+          assigneeId: saved.organizerId,
+          dueAt: new Date(Math.max(Date.now(), start.getTime() - 2 * 3600 * 1000)),
+          customerId: saved.customerId,
+          leadId: saved.leadId,
+        },
+      });
+
+      await tx.activity.create({
+        data: {
+          type: ActivityType.MEETING,
+          summary: `Rendez-vous ${saved.reference} confirme pour le ${start.toISOString().slice(0, 16).replace('T', ' ')}`,
+          actorUserId: actorUserId || null,
+          customerId: saved.customerId,
+          leadId: saved.leadId,
+          contactId: saved.contactId,
+          opportunityId: saved.opportunityId,
+        },
+      });
+
+      if (this.outbox) {
+        await this.outbox.enqueue(
+          {
+            aggregateType: 'Appointment',
+            aggregateId: saved.id,
+            eventType: 'APPOINTMENT_CONFIRMED',
+            idempotencyKey: `appointment-confirmed:${saved.id}`,
+            destination: 'NATIVE_AUTOMATION',
+            payload: {
+              appointmentId: saved.id,
+              reference: saved.reference,
+              scheduledStartAt: start.toISOString(),
+              customerId: saved.customerId,
+              leadId: saved.leadId,
+              ownerId: saved.organizerId,
+            },
+          },
+          tx,
+        );
+      }
+
+      return saved;
+    });
+
     await this.followUpService.stopActiveFollowUps({
-      identityId: apt.identityId,
-      customerId: apt.customerId,
-      leadId: apt.leadId,
+      identityId: updated.identityId,
+      customerId: updated.customerId,
+      leadId: updated.leadId,
       stopReason: 'CUSTOMER_REPLIED',
       actorUserId: actorUserId || null,
       recalculateNextActionText: `Preparer le rendez-vous confirme ${updated.reference} du ${start.toISOString().slice(0, 16).replace('T', ' ')}`,
-    });
-
-    // Create reminder / preparation task
-    await this.prisma.task.create({
-      data: {
-        title: `Preparation RDV confirme : ${updated.title}`,
-        description: `Date convenue : ${start.toISOString()} (${updated.locationOrLink})`,
-        taskType: TaskType.MEETING,
-        priority: PriorityLevel.HIGH,
-        assigneeId: updated.organizerId,
-        dueAt: new Date(Math.max(Date.now(), start.getTime() - 2 * 3600 * 1000)),
-        customerId: updated.customerId,
-        leadId: updated.leadId,
-      },
-    });
-
-    await this.prisma.activity.create({
-      data: {
-        type: ActivityType.MEETING,
-        summary: `Rendez-vous ${updated.reference} confirme pour le ${start.toISOString().slice(0, 16).replace('T', ' ')}`,
-        actorUserId: actorUserId || null,
-        customerId: updated.customerId,
-        leadId: updated.leadId,
-        contactId: updated.contactId,
-        opportunityId: updated.opportunityId,
-      },
     });
 
     await this.identityService.appendTimelineEvent({

@@ -300,7 +300,7 @@ export const CORE_WORKFORCE_AGENTS = [
     slug: 'operations-agent',
     name: 'Operations Agent',
     responsibility:
-      'Coordinates internal tasks, session logistics checklists, overdue follow-ups, document verification, and outbox/n8n workflow exception recovery.',
+      'Coordinates internal tasks, session logistics checklists, overdue follow-ups, document verification, and outbox/automation exception recovery.',
     mission:
       'Keep training logistics, employee workflows, and administrative follow-ups running on time with full audit traceability.',
     scopeBoundariesJson: {
@@ -631,8 +631,8 @@ export class AiWorkforceService implements OnModuleInit {
   }
 
   async bootstrapWorkforceCatalog() {
-    // 1. Seed dynamic Model Gateway routing policies
-    await this.modelGateway.upsertRoutePolicy({
+    // 1. Ensure default Model Gateway routing policies exist without overwriting admin edits
+    await this.modelGateway.ensureDefaultRoutePolicy({
       taskTier: 'FAST_CLASSIFICATION',
       label: 'Fast Classification & 5-Language Triage',
       primaryProvider: 'GEMINI',
@@ -644,7 +644,7 @@ export class AiWorkforceService implements OnModuleInit {
       outputCostPer1kUsd: 0.0006,
       dailyBudgetUsd: 15,
     });
-    await this.modelGateway.upsertRoutePolicy({
+    await this.modelGateway.ensureDefaultRoutePolicy({
       taskTier: 'BALANCED_EXECUTION',
       label: 'Balanced Autonomous Workforce Execution',
       primaryProvider: 'GEMINI',
@@ -656,7 +656,7 @@ export class AiWorkforceService implements OnModuleInit {
       outputCostPer1kUsd: 0.0012,
       dailyBudgetUsd: 35,
     });
-    await this.modelGateway.upsertRoutePolicy({
+    await this.modelGateway.ensureDefaultRoutePolicy({
       taskTier: 'DEEP_REASONING',
       label: 'Executive Intelligence & Complex Multi-Step Reasoning',
       primaryProvider: 'GEMINI',
@@ -683,53 +683,42 @@ export class AiWorkforceService implements OnModuleInit {
       skillIdsBySlug.set(def.slug, skill.id);
     }
 
-    // 3. Seed 7 Canonical Autonomous AI Workforce Agents + Immutable Version 1 Instructions + Skill Bindings
+    // 3. Seed 7 Canonical Autonomous AI Workforce Agents without overwriting runtime admin customizations
     for (const def of CORE_WORKFORCE_AGENTS) {
-      const agent = await this.prisma.aiAgent.upsert({
-        where: { slug: def.slug },
-        update: {
-          name: def.name,
-          responsibility: def.responsibility,
-          mission: def.mission,
-          scopeBoundariesJson: def.scopeBoundariesJson as any,
-          modelName: def.modelName,
-          maxSteps: def.maxSteps,
-          timeoutMs: def.timeoutMs,
-          dailyCostCapUsd: def.dailyCostCapUsd,
-          allowedToolsJson: def.allowedToolsJson as any,
-          deniedToolsJson: def.deniedToolsJson as any,
-          knowledgeSectionsJson: def.knowledgeSectionsJson as any,
-          memoryAccessPolicyJson: def.memoryAccessPolicyJson as any,
-          inputSchemaJson: def.inputSchemaJson as any,
-          outputSchemaJson: def.outputSchemaJson as any,
-          escalationRulesJson: def.escalationRulesJson as any,
-          autonomyLevel: def.autonomyLevel,
-          isWorkforceCore: true,
-        },
-        create: {
-          slug: def.slug,
-          name: def.name,
-          responsibility: def.responsibility,
-          mission: def.mission,
-          scopeBoundariesJson: def.scopeBoundariesJson as any,
-          systemPrompt: def.systemPrompt,
-          modelName: def.modelName,
-          maxSteps: def.maxSteps,
-          timeoutMs: def.timeoutMs,
-          dailyCostCapUsd: def.dailyCostCapUsd,
-          allowedToolsJson: def.allowedToolsJson as any,
-          deniedToolsJson: def.deniedToolsJson as any,
-          knowledgeSectionsJson: def.knowledgeSectionsJson as any,
-          memoryAccessPolicyJson: def.memoryAccessPolicyJson as any,
-          inputSchemaJson: def.inputSchemaJson as any,
-          outputSchemaJson: def.outputSchemaJson as any,
-          escalationRulesJson: def.escalationRulesJson as any,
-          autonomyLevel: def.autonomyLevel,
-          requiresHumanApproval: false,
-          isWorkforceCore: true,
-          version: 1,
-        },
-      });
+      const existingAgent = await this.prisma.aiAgent.findUnique({ where: { slug: def.slug } });
+      const agent = existingAgent
+        ? await this.prisma.aiAgent.update({
+            where: { id: existingAgent.id },
+            data: {
+              isWorkforceCore: true,
+              ...(!existingAgent.mission ? { mission: def.mission } : {}),
+            },
+          })
+        : await this.prisma.aiAgent.create({
+            data: {
+              slug: def.slug,
+              name: def.name,
+              responsibility: def.responsibility,
+              mission: def.mission,
+              scopeBoundariesJson: def.scopeBoundariesJson as any,
+              systemPrompt: def.systemPrompt,
+              modelName: def.modelName,
+              maxSteps: def.maxSteps,
+              timeoutMs: def.timeoutMs,
+              dailyCostCapUsd: def.dailyCostCapUsd,
+              allowedToolsJson: def.allowedToolsJson as any,
+              deniedToolsJson: def.deniedToolsJson as any,
+              knowledgeSectionsJson: def.knowledgeSectionsJson as any,
+              memoryAccessPolicyJson: def.memoryAccessPolicyJson as any,
+              inputSchemaJson: def.inputSchemaJson as any,
+              outputSchemaJson: def.outputSchemaJson as any,
+              escalationRulesJson: def.escalationRulesJson as any,
+              autonomyLevel: def.autonomyLevel,
+              requiresHumanApproval: false,
+              isWorkforceCore: true,
+              version: 1,
+            },
+          });
 
       await this.prisma.aiAgentInstructionVersion.upsert({
         where: { agentId_version: { agentId: agent.id, version: 1 } },
@@ -745,7 +734,12 @@ export class AiWorkforceService implements OnModuleInit {
       for (const skillSlug of def.skills) {
         const skillId = skillIdsBySlug.get(skillSlug);
         if (skillId) {
-          await this.skillsRegistry.bindSkillToAgent(agent.id, skillId, 1);
+          const existingBinding = await this.prisma.aiAgentSkillBinding.findUnique({
+            where: { agentId_skillId: { agentId: agent.id, skillId } },
+          });
+          if (!existingBinding) {
+            await this.skillsRegistry.bindSkillToAgent(agent.id, skillId, 1);
+          }
         }
       }
     }
@@ -830,7 +824,7 @@ export class AiWorkforceService implements OnModuleInit {
     if (/(devis|tarif|prix|presupuesto|cotizacion|quote|discount|remise|opportunite|pipeline|lead)/i.test(t)) {
       return 'sales-conversion-agent';
     }
-    if (/(tache|logistique|salle|workflow|outbox|n8n|planning|checklist|operations)/i.test(t)) {
+    if (/(tache|logistique|salle|workflow|outbox|automation|automatisation|planning|checklist|operations)/i.test(t)) {
       return 'operations-agent';
     }
     return 'customer-experience-agent';
@@ -876,6 +870,19 @@ export class AiWorkforceService implements OnModuleInit {
     const traceId = randomUUID();
     const agent = await this.prisma.aiAgent.findUnique({
       where: { slug: opts.agentSlug },
+      include: {
+        instructionVersions: { orderBy: { version: 'desc' }, take: 5 },
+        skillBindings: {
+          where: { isEnabled: true },
+          include: {
+            skill: {
+              include: {
+                versions: { orderBy: { version: 'desc' }, take: 5 },
+              },
+            },
+          },
+        },
+      },
     });
     if (!agent) throw new NotFoundException(`Workforce agent '${opts.agentSlug}' not found`);
     if (!agent.isActive || agent.isPaused) {
@@ -1091,26 +1098,58 @@ export class AiWorkforceService implements OnModuleInit {
       customerMemoryCount: customerMem.entries.length,
     };
 
-    if (opts.actionKey === 'recommend_training' || agent.slug === 'training-advisor-agent') {
+    const effectiveSlug =
+      agent.slug === 'ai-supervisor' && routedAgent !== 'ai-supervisor'
+        ? routedAgent
+        : agent.slug;
+
+    if (agent.slug === 'ai-supervisor') {
+      toolCalls.push({
+        tool: 'route_agent',
+        verified: true,
+        summary: `Supervisor routed task to '${routedAgent}' (${routingTier})`,
+      });
+    }
+
+    if (opts.actionKey === 'recommend_training' || effectiveSlug === 'training-advisor-agent') {
+      const stopWords = new Set([
+        'formation', 'bonjour', 'nous', 'cherchons', 'une', 'pour', 'avec', 'dans', 'entreprise', 'intra',
+        'cursos', 'curso', 'hola', 'buenos', 'dias', 'sobre', 'para', 'nuestra', 'necesitamos', 'informacion', 'empresa', 'gracias',
+        'hello', 'please', 'about', 'training', 'course', 'bghit', 'afak', 'salam', 'مرحبا', 'دورة', 'تكوين',
+      ]);
       const tokens = opts.inputText
         .toLowerCase()
         .normalize('NFD')
         .replace(/[\u0300-\u036f]/g, '')
-        .split(/[^a-z0-9]+/)
-        .filter((w) => w.length >= 4 && !['formation', 'bonjour', 'cursos', 'curso', 'necesitamos', 'informacion', 'empresa'].includes(w));
+        .split(/[^\p{L}\p{N}]+/u)
+        .filter((w) => w.length >= 3 && !stopWords.has(w));
       const programmes = await this.prisma.trainingProgramme.findMany({
         where: {
           deletedAt: null,
           isActive: true,
           ...(tokens.length
             ? {
-                OR: tokens.slice(0, 3).map((tk) => ({
-                  title: { contains: tk, mode: 'insensitive' as const },
-                })),
+                OR: tokens.slice(0, 4).flatMap((tk) => [
+                  { title: { contains: tk, mode: 'insensitive' as const } },
+                  { description: { contains: tk, mode: 'insensitive' as const } },
+                ]),
               }
             : {}),
         },
-        select: { id: true, reference: true, title: true, durationDays: true },
+        select: {
+          id: true,
+          reference: true,
+          title: true,
+          durationDays: true,
+          priceInterMad: true,
+          priceIntraMad: true,
+          sessions: {
+            where: { deletedAt: null, startDate: { gte: new Date() } },
+            select: { id: true, reference: true, startDate: true, endDate: true, deliveryMode: true, status: true },
+            orderBy: { startDate: 'asc' },
+            take: 2,
+          },
+        },
         take: 5,
       });
       verifiedOutput.matchedProgrammes = programmes;
@@ -1121,7 +1160,7 @@ export class AiWorkforceService implements OnModuleInit {
       });
     }
 
-    if (opts.actionKey === 'score_lead' || agent.slug === 'sales-conversion-agent') {
+    if (opts.actionKey === 'score_lead' || effectiveSlug === 'sales-conversion-agent') {
       const hasCompany = /(societe|entreprise|empresa|company|charika|شركة|intra)/i.test(opts.inputText);
       const hasCsf = /(csf|ofppt|financement)/i.test(opts.inputText);
       const score = Math.min(100, 50 + (hasCompany ? 25 : 0) + (hasCsf ? 15 : 0));
@@ -1137,18 +1176,69 @@ export class AiWorkforceService implements OnModuleInit {
       });
     }
 
-    if (opts.actionKey === 'generate_executive_brief' || agent.slug === 'ceo-intelligence-agent') {
+    if (
+      opts.actionKey === 'triage_support_ticket' ||
+      opts.actionKey === 'summarize_customer' ||
+      effectiveSlug === 'customer-success-agent'
+    ) {
+      const targetCustomerId = opts.payload?.customerId ? String(opts.payload.customerId) : undefined;
+      const [openTickets, customerSnapshot] = await Promise.all([
+        this.prisma.supportTicket.count({
+          where: {
+            status: { in: ['OPEN', 'IN_PROGRESS', 'WAITING_CUSTOMER'] },
+            ...(targetCustomerId ? { customerId: targetCustomerId } : {}),
+          },
+        }),
+        targetCustomerId
+          ? this.prisma.customer.findUnique({
+              where: { id: targetCustomerId },
+              select: {
+                id: true,
+                displayName: true,
+                lifecycleStage: true,
+                _count: { select: { quotations: true, invoices: true, registrations: true, supportTickets: true } },
+              },
+            })
+          : Promise.resolve(null),
+      ]);
+      verifiedOutput.openSupportTickets = openTickets;
+      if (customerSnapshot) {
+        verifiedOutput.customer360 = customerSnapshot;
+      }
+      toolCalls.push({
+        tool: opts.actionKey === 'summarize_customer' ? 'summarize_customer' : 'triage_support_ticket',
+        verified: true,
+        summary: `Verified ${openTickets} open support tickets${customerSnapshot ? ` for ${customerSnapshot.displayName}` : ''}`,
+      });
+    }
+
+    if (effectiveSlug === 'operations-agent') {
+      const overdueTasks = await this.prisma.task.count({
+        where: { deletedAt: null, status: { notIn: ['COMPLETED', 'CANCELLED'] }, dueAt: { lt: new Date() } },
+      });
+      verifiedOutput.overdueOperationalTasks = overdueTasks;
+      toolCalls.push({
+        tool: 'operations_backlog_check',
+        verified: true,
+        summary: `Checked operational backlog (${overdueTasks} overdue tasks)`,
+      });
+    }
+
+    if (opts.actionKey === 'generate_executive_brief' || effectiveSlug === 'ceo-intelligence-agent') {
       const [customersCount, leadsCount, sessionsCount, paidAgg, unpaidAgg] =
         await Promise.all([
           this.prisma.customer.count({ where: { deletedAt: null } }),
           this.prisma.lead.count({ where: { deletedAt: null } }),
-          this.prisma.trainingSession.count(),
+          this.prisma.trainingSession.count({ where: { deletedAt: null } }),
           this.prisma.payment.aggregate({
             where: { verificationStatus: 'VERIFIED' },
             _sum: { amountMad: true },
           }),
           this.prisma.invoice.aggregate({
-            where: { status: { in: ['ISSUED', 'SENT', 'PARTIALLY_PAID', 'OVERDUE'] } },
+            where: {
+              deletedAt: null,
+              status: { in: ['ISSUED', 'SENT', 'PARTIALLY_PAID', 'OVERDUE'] },
+            },
             _sum: { balanceDueMad: true },
           }),
         ]);
@@ -1213,6 +1303,38 @@ export class AiWorkforceService implements OnModuleInit {
 
     // Dynamic Model Gateway invocation (skips external network during dryRun evaluation for deterministic latency)
     const redacted = this.policyGuard.redactPiiForCndp(injection.sanitizedText);
+    const kbContext = companyKnowledge
+      .map((doc) => `[KB:${doc.section}] ${doc.title}: ${String(doc.content || '').slice(0, 450)}`)
+      .join('\n');
+    const memoryContext = customerMem.entries
+      .slice(0, 5)
+      .map((entry: any) => {
+        const cleanSummary = this.policyGuard.redactPiiForCndp(String(entry.summary || '')).sanitized;
+        return `[MEM:${entry.channel}/${entry.language}] ${cleanSummary.slice(0, 250)}`;
+      })
+      .join('\n');
+    const activeInstruction =
+      agent.instructionVersions?.find((iv) => iv.version === agent.version)?.systemPrompt ||
+      agent.systemPrompt;
+    const skillContracts = (agent.skillBindings || [])
+      .map((binding) => {
+        const ver = binding.pinnedVersion ?? binding.skill.activeVersion;
+        const skillVer =
+          binding.skill.versions.find((v) => v.version === ver) || binding.skill.versions[0];
+        return skillVer?.instructions
+          ? `[SKILL:${binding.skill.slug}@v${skillVer.version}] ${skillVer.instructions}`
+          : '';
+      })
+      .filter(Boolean)
+      .join('\n');
+    const enforcedSystemPrompt = [
+      activeInstruction,
+      skillContracts ? `Bound Skill Contracts:\n${skillContracts}` : '',
+      'MANDATORY SAFETY RULES: Never pretend to be a human. Never invent prices, discounts, session dates, or contractual commitments outside the Verified facts or Company Knowledge provided. Escalate uncertain or sensitive financial/legal requests to a human advisor.',
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
     const gatewayResult = opts.dryRun
       ? {
           text: null,
@@ -1229,8 +1351,16 @@ export class AiWorkforceService implements OnModuleInit {
         }
       : await this.modelGateway.generate({
           taskTier: routingTier,
-          systemPrompt: agent.systemPrompt,
-          userPrompt: `Language=${detectedLanguage}. Verified facts=${JSON.stringify(verifiedOutput)}. Request: ${redacted.sanitized}`,
+          systemPrompt: enforcedSystemPrompt,
+          userPrompt: [
+            `Language=${detectedLanguage}.`,
+            `Verified facts=${JSON.stringify(verifiedOutput)}.`,
+            kbContext ? `Approved Company Knowledge:\n${kbContext}` : '',
+            memoryContext ? `Customer Conversation Memory:\n${memoryContext}` : '',
+            `Request: ${redacted.sanitized}`,
+          ]
+            .filter(Boolean)
+            .join('\n\n'),
           maxTokens: agent.maxTokens,
           temperature: Number(agent.temperature),
           timeoutMs: agent.timeoutMs,
@@ -1238,14 +1368,32 @@ export class AiWorkforceService implements OnModuleInit {
           agentId: agent.id,
         });
 
-    verifiedOutput.draftReply =
+    let safeDraftText =
       gatewayResult.text || this.buildMultilingualDraft(detectedLanguage, opts.inputText);
+    if (
+      gatewayResult.text &&
+      (this.policyGuard.containsCommercialCommitment(gatewayResult.text) ||
+        this.policyGuard.violatesHumanDisclosure(gatewayResult.text))
+    ) {
+      verifiedOutput.outputGuardrailTriggered = true;
+      safeDraftText = this.buildMultilingualDraft(detectedLanguage, opts.inputText);
+    }
+
+    verifiedOutput.draftReply = safeDraftText;
     verifiedOutput.operationsSummary =
       verifiedOutput.executiveSummary ||
       `Executed '${opts.actionKey}' via ${agent.name} (${gatewayResult.providerUsed}/${gatewayResult.modelUsed})`;
     verifiedOutput.priority = 'MEDIUM';
     verifiedOutput.recommendedAction =
       verifiedOutput.recommendedNextStep || 'Continue verified workflow';
+
+    const outputSchemaCheck = this.skillsRegistry.validateAgainstJsonSchema(
+      verifiedOutput,
+      agent.outputSchemaJson as Record<string, any>,
+    );
+    if (!outputSchemaCheck.valid) {
+      verifiedOutput.outputSchemaWarnings = outputSchemaCheck.errors;
+    }
 
     let executionId: string | null = null;
     if (!opts.dryRun) {

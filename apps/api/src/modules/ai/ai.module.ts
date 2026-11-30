@@ -8,6 +8,7 @@ import {
   Logger,
   Module,
   NotFoundException,
+  Optional,
   Param,
   Patch,
   Post,
@@ -26,7 +27,6 @@ import {
   LeadStatus,
   PriorityLevel,
 } from '@prisma/client';
-import OpenAI from 'openai';
 import { randomUUID } from 'node:crypto';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import {
@@ -43,33 +43,44 @@ import { CustomerMemoryService } from './customer-memory.service';
 import { AiEvaluationService } from './ai-evaluation.service';
 import { AiWorkforceService } from './ai-workforce.service';
 import { AiWorkforceController } from './ai-workforce.controller';
+import {
+  HandoverAiExecutionDto,
+  OrchestrateAiDto,
+  PauseAgentDto,
+  ReviewAiExecutionDto,
+  UpdateAgentConfigDto,
+  UpsertKnowledgeDocDto,
+} from './dto/workforce.dto';
 
 const sharedPolicyGuard = new AiPolicyGuardService();
 
 @Injectable()
 export class AiOrchestratorService {
   private readonly logger = new Logger(AiOrchestratorService.name);
-  private readonly openai: OpenAI | null;
 
   constructor(
     private readonly prisma: PrismaService,
     private readonly config: ConfigService,
     private readonly realtime: RealtimeGateway,
-  ) {
-    const apiKey = this.config.get<string>('OPENAI_API_KEY')?.trim();
-    this.openai = apiKey ? new OpenAI({ apiKey }) : null;
+    @Optional() private readonly policyGuard?: AiPolicyGuardService,
+    @Optional() private readonly gateway?: AiModelGatewayService,
+    @Optional() private readonly memory?: CustomerMemoryService,
+  ) {}
+
+  private get guard(): AiPolicyGuardService {
+    return this.policyGuard || sharedPolicyGuard;
   }
 
   detectLanguage(text: string): LanguageCode {
-    return sharedPolicyGuard.detectLanguage(text);
+    return this.guard.detectLanguage(text);
   }
 
   containsCommercialCommitment(text: string): boolean {
-    return sharedPolicyGuard.containsCommercialCommitment(text);
+    return this.guard.containsCommercialCommitment(text);
   }
 
   redactPiiForCndp(text: string): { sanitized: string; redactions: number } {
-    return sharedPolicyGuard.redactPiiForCndp(text);
+    return this.guard.redactPiiForCndp(text);
   }
 
   private cosineSimilarity(a: number[], b: number[]): number {
@@ -86,6 +97,32 @@ export class AiOrchestratorService {
     return dot / (Math.sqrt(normA) * Math.sqrt(normB));
   }
 
+  private computeTrigramSimilarity(a: string, b: string): number {
+    const normalize = (s: string) =>
+      s
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+    const trigrams = (s: string): Set<string> => {
+      const padded = `  ${normalize(s)}  `;
+      const set = new Set<string>();
+      for (let i = 0; i <= padded.length - 3; i++) {
+        set.add(padded.slice(i, i + 3));
+      }
+      return set;
+    };
+    const setA = trigrams(a);
+    const setB = trigrams(b);
+    if (setA.size === 0 || setB.size === 0) return 0;
+    let intersection = 0;
+    for (const tri of setA) {
+      if (setB.has(tri)) intersection++;
+    }
+    return intersection / Math.sqrt(setA.size * setB.size);
+  }
+
   async searchKnowledge(query: string, sections?: KnowledgeSection[]) {
     const docs = await this.prisma.knowledgeDocument.findMany({
       where: {
@@ -95,39 +132,36 @@ export class AiOrchestratorService {
       },
     });
 
-    const terms = query
+    const normQuery = query
       .toLowerCase()
-      .split(/\W+/)
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '');
+    const terms = normQuery
+      .split(/[^\p{L}\p{N}]+/u)
       .filter((t) => t.length >= 3);
 
-    let queryEmbedding: number[] | null = null;
-    if (this.openai && query.trim().length > 4) {
-      try {
-        const embModel = this.config.get<string>('OPENAI_EMBEDDING_MODEL') || 'text-embedding-3-small';
-        const resp = await this.openai.embeddings.create({ model: embModel, input: query.slice(0, 1000) });
-        queryEmbedding = resp.data[0]?.embedding || null;
-      } catch (err) {
-        this.logger.warn(`Embedding lookup skipped: ${(err as Error).message}`);
-      }
-    }
-
     const scored = docs.map((doc) => {
-      const hay = `${doc.title} ${doc.content}`.toLowerCase();
+      const normTitle = doc.title
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '');
+      const normBody = `${normTitle} ${String(doc.content || '')
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')}`;
       let lexicalScore = 0;
       for (const term of terms) {
-        if (hay.includes(term)) lexicalScore += 1;
+        if (normTitle.includes(term)) lexicalScore += 3;
+        else if (normBody.includes(term)) lexicalScore += 1;
       }
-      let vectorScore = 0;
-      if (queryEmbedding && Array.isArray(doc.embeddingVectorJson)) {
-        vectorScore = this.cosineSimilarity(queryEmbedding, doc.embeddingVectorJson as number[]);
-      }
+      const semanticScore = this.computeTrigramSimilarity(query, `${doc.title} ${doc.content}`);
       return {
         id: doc.id,
         section: doc.section,
         slug: doc.slug,
         title: doc.title,
         content: doc.content,
-        score: lexicalScore + vectorScore * 5,
+        score: Math.round((lexicalScore + semanticScore * 4) * 1000) / 1000,
       };
     });
 
@@ -219,6 +253,27 @@ export class AiOrchestratorService {
         input.text || input.bodyText || input.query || input.subject || input.fullName || 'INNOV MAROC',
       );
 
+      const injectionCheck = this.guard.inspectPromptInjection(queryText);
+      if (injectionCheck.blocked) {
+        const blockedExec = await this.prisma.aiAgentExecution.update({
+          where: { id: execution.id },
+          data: {
+            status: AiExecutionStatus.BLOCKED_POLICY,
+            approvalStatus: ApprovalStatus.REJECTED,
+            injectionFlagged: true,
+            policyVerdict: 'BLOCKED',
+            errorMessage: `Prompt injection blocked (${injectionCheck.matchedPatterns.join(', ')})`,
+            outputStructuredJson: {
+              blocked: true,
+              matchedPatterns: injectionCheck.matchedPatterns,
+            },
+            latencyMs: Date.now() - startMs,
+          },
+          include: { agent: { select: { id: true, slug: true, name: true, autonomyLevel: true } } },
+        });
+        return blockedExec;
+      }
+
       const knowledge = await this.searchKnowledge(queryText, sections);
       toolCalls.push({
         tool: 'search_knowledge',
@@ -233,20 +288,45 @@ export class AiOrchestratorService {
         });
       }
 
+      const memLookup = this.memory
+        ? await this.memory
+            .retrieveForAgent(
+              { readCustomerMemory: true },
+              {
+                customerId: input.customerId ? String(input.customerId) : undefined,
+                identityId: input.identityId ? String(input.identityId) : undefined,
+              },
+              4,
+            )
+            .catch(() => ({ allowed: true, entries: [] as Array<{ memoryType: string; summary: string }> }))
+        : { allowed: true, entries: [] as Array<{ memoryType: string; summary: string }> };
+      const memContext = memLookup.entries || [];
+      if (memContext.length > 0) {
+        toolCalls.push({
+          tool: 'retrieve_customer_memory',
+          summary: `Loaded ${memContext.length} prior customer memory entries`,
+        });
+      }
+
       let outputStructured: Record<string, any> = {};
       let promptTokens = 0;
       let completionTokens = 0;
+      let providerUsed = 'DETERMINISTIC_POLICY_FALLBACK';
+      let modelUsed = agent.modelName || 'deterministic-policy-v2';
+      let estimatedCostUsd = 0;
 
-      if (this.openai) {
-        const privacySetting = await this.prisma.systemSetting.findUnique({
+      const privacySetting = await this.prisma.systemSetting
+        .findUnique({
           where: { key: 'governance_and_privacy' },
-        });
-        const cndpActive =
-          (privacySetting?.valueJson as any)?.cndpLaw0908PiiRedactionForExternalAi !== false;
-        const promptInput = cndpActive
-          ? this.redactPiiForCndp(JSON.stringify(input)).sanitized
-          : JSON.stringify(input);
+        })
+        .catch(() => null);
+      const cndpActive =
+        (privacySetting?.valueJson as any)?.cndpLaw0908PiiRedactionForExternalAi !== false;
+      const promptInput = cndpActive
+        ? this.redactPiiForCndp(JSON.stringify(input)).sanitized
+        : JSON.stringify(input);
 
+      if (this.gateway) {
         const knowledgeContext = knowledge
           .map((k) => `[${k.section}] ${k.title}: ${k.content}`)
           .join('\n');
@@ -256,28 +336,51 @@ export class AiOrchestratorService {
               `- ${p.reference}: ${p.title} (${p.durationDays}j, categorie: ${p.category.name}, tarif inter: ${p.priceInterMad ? `${p.priceInterMad} MAD` : 'Sur devis'})`,
           )
           .join('\n');
+        const memorySection =
+          memContext.length > 0
+            ? `\n\nMEMOIRE CLIENT:\n${memContext.map((m) => `- [${m.memoryType}] ${m.summary}`).join('\n')}`
+            : '';
 
-        const completion = await this.openai.chat.completions.create({
-          model: agent.modelName || 'gpt-4o-mini',
-          temperature: Number(agent.temperature),
-          max_tokens: agent.maxTokens,
-          response_format: { type: 'json_object' },
-          messages: [
-            {
-              role: 'system',
-              content: `${agent.systemPrompt}\n\nCONNAISSANCES VERIFIEES INNOV MAROC:\n${knowledgeContext}\n\nCATALOGUE VERIFIE:\n${catalogueContext || 'Aucun module exact trouve; proposer orientation sur devis.'}\n\nRetourne strictement un objet JSON structure.`,
-            },
-            { role: 'user', content: promptInput },
-          ],
+        const gwRes = await this.gateway.generate({
+          taskTier: agentSlug.includes('lead') ? 'FAST_CLASSIFICATION' : 'BALANCED_EXECUTION',
+          systemPrompt: `${agent.systemPrompt}\nRegle stricte: Tu es un assistant IA officiel d'INNOV MAROC. Ne jamais pretender etre humain.\n\nCONNAISSANCES VERIFIEES INNOV MAROC:\n${knowledgeContext}\n\nCATALOGUE VERIFIE:\n${catalogueContext || 'Aucun module exact trouve; proposer orientation sur devis.'}${memorySection}\n\nRetourne strictement un objet JSON valide.`,
+          userPrompt: promptInput,
+          maxTokens: agent.maxTokens || 1000,
+          temperature: Number(agent.temperature ?? 0.2),
+          agentId: agent.id,
         });
 
-        promptTokens = completion.usage?.prompt_tokens ?? 0;
-        completionTokens = completion.usage?.completion_tokens ?? 0;
-        const rawJson = completion.choices[0]?.message?.content || '{}';
-        outputStructured = {
-          providerMode: 'OPENAI_LIVE',
-          ...JSON.parse(rawJson),
-        };
+        providerUsed = gwRes.providerUsed;
+        modelUsed = gwRes.modelUsed;
+        promptTokens = gwRes.promptTokens;
+        completionTokens = gwRes.completionTokens;
+        estimatedCostUsd = gwRes.estimatedCostUsd;
+
+        if (gwRes.text) {
+          try {
+            const jsonMatch = gwRes.text.match(/\{[\s\S]*\}/);
+            outputStructured = {
+              providerMode: `${gwRes.providerUsed}:${gwRes.modelUsed}`,
+              ...JSON.parse(jsonMatch ? jsonMatch[0] : gwRes.text),
+            };
+          } catch {
+            outputStructured = await this.executeDeterministicDomainLogic(
+              agent.slug,
+              input,
+              catalogueMatch,
+              knowledge,
+              toolCalls,
+            );
+          }
+        } else {
+          outputStructured = await this.executeDeterministicDomainLogic(
+            agent.slug,
+            input,
+            catalogueMatch,
+            knowledge,
+            toolCalls,
+          );
+        }
       } else {
         outputStructured = await this.executeDeterministicDomainLogic(
           agent.slug,
@@ -292,7 +395,9 @@ export class AiOrchestratorService {
         outputStructured.suggestedReply || outputStructured.draftBody || outputStructured.message || '',
       );
       const hasOffer = this.containsCommercialCommitment(draftText);
-      const hasSensitiveEscalation = Boolean(outputStructured.escalateToHuman);
+      const violatesHumanDisclosure = this.guard.violatesHumanDisclosure(draftText);
+      const hasSensitiveEscalation =
+        Boolean(outputStructured.escalateToHuman) || violatesHumanDisclosure;
       const needsApproval = Boolean(
         agent.requiresHumanApproval ||
           hasOffer ||
@@ -300,7 +405,9 @@ export class AiOrchestratorService {
           (agent.autonomyLevel === AiAutonomyLevel.LEVEL_2_SUPERVISED && draftText.length > 0),
       );
       const totalTokens = promptTokens + completionTokens;
-      const estimatedCostUsd = Number(((totalTokens / 1_000_000) * 0.35).toFixed(6));
+      if (estimatedCostUsd === 0 && totalTokens > 0) {
+        estimatedCostUsd = Number(((totalTokens / 1_000_000) * 0.35).toFixed(6));
+      }
       const latencyMs = Date.now() - startMs;
 
       const finalExec = await this.prisma.aiAgentExecution.update({
@@ -309,6 +416,8 @@ export class AiOrchestratorService {
           outputStructuredJson: {
             ...outputStructured,
             autonomyLevel: agent.autonomyLevel,
+            providerUsed,
+            modelUsed,
           },
           toolCallsJson: toolCalls,
           status: needsApproval
@@ -317,6 +426,8 @@ export class AiOrchestratorService {
           approvalStatus: needsApproval
             ? ApprovalStatus.PENDING_APPROVAL
             : ApprovalStatus.NOT_REQUIRED,
+          providerUsed,
+          modelUsed,
           promptTokens,
           completionTokens,
           totalTokens,
@@ -816,33 +927,37 @@ export class AiOrchestratorService {
     }
   }
 
+  resolveOrchestratorTargetSlug(taskDescription: string, payload?: Record<string, any>): string {
+    const lower = `${taskDescription || ''} ${JSON.stringify(payload || {})}`.toLowerCase();
+    if (lower.includes('ticket') || lower.includes('support') || lower.includes('reclamation'))
+      return 'support-agent';
+    if (lower.includes('360') || lower.includes('intelligence'))
+      return 'customer-intelligence-agent';
+    if (lower.includes('whatsapp') || lower.includes('darija')) return 'whatsapp-agent';
+    if (lower.includes('rdv') || lower.includes('rendez-vous') || lower.includes('appointment'))
+      return 'appointment-agent';
+    if (lower.includes('doublon') || lower.includes('identite') || lower.includes('identity'))
+      return 'identity-agent';
+    if (lower.includes('devis') || lower.includes('proposition') || lower.includes('quote'))
+      return 'sales-agent';
+    if (lower.includes('fidelisation') || lower.includes('retention') || lower.includes('churn'))
+      return 'retention-agent';
+    if (lower.includes('email') || lower.includes('outlook')) return 'email-agent';
+    if (lower.includes('lead') || lower.includes('prospect')) return 'lead-agent';
+    if (lower.includes('facture') || lower.includes('invoice') || lower.includes('paiement'))
+      return 'finance-agent';
+    if (lower.includes('relance') || lower.includes('follow')) return 'follow-up-agent';
+    if (lower.includes('campagne') || lower.includes('marketing')) return 'marketing-agent';
+    if (lower.includes('rapport') || lower.includes('report')) return 'reporting-agent';
+    if (lower.includes('equipe') || lower.includes('team')) return 'team-agent';
+    if (lower.includes('formation') || lower.includes('session') || lower.includes('catalogue'))
+      return 'training-agent';
+    return 'knowledge-agent';
+  }
+
   async orchestrate(taskDescription: string, payload: Record<string, any>, userId?: string) {
     const traceId = randomUUID();
-    const lower = `${taskDescription} ${JSON.stringify(payload)}`.toLowerCase();
-    let targetSlug = 'knowledge-agent';
-    if (lower.includes('ticket') || lower.includes('support') || lower.includes('reclamation'))
-      targetSlug = 'support-agent';
-    else if (lower.includes('360') || lower.includes('intelligence'))
-      targetSlug = 'customer-intelligence-agent';
-    else if (lower.includes('whatsapp') || lower.includes('darija')) targetSlug = 'whatsapp-agent';
-    else if (lower.includes('rdv') || lower.includes('rendez-vous') || lower.includes('appointment'))
-      targetSlug = 'appointment-agent';
-    else if (lower.includes('doublon') || lower.includes('identite') || lower.includes('identity'))
-      targetSlug = 'identity-agent';
-    else if (lower.includes('devis') || lower.includes('proposition') || lower.includes('quote'))
-      targetSlug = 'sales-agent';
-    else if (lower.includes('fidelisation') || lower.includes('retention') || lower.includes('churn'))
-      targetSlug = 'retention-agent';
-    else if (lower.includes('email') || lower.includes('outlook')) targetSlug = 'email-agent';
-    else if (lower.includes('lead') || lower.includes('prospect')) targetSlug = 'lead-agent';
-    else if (lower.includes('facture') || lower.includes('invoice') || lower.includes('paiement'))
-      targetSlug = 'finance-agent';
-    else if (lower.includes('relance') || lower.includes('follow')) targetSlug = 'follow-up-agent';
-    else if (lower.includes('campagne') || lower.includes('marketing')) targetSlug = 'marketing-agent';
-    else if (lower.includes('rapport') || lower.includes('report')) targetSlug = 'reporting-agent';
-    else if (lower.includes('equipe') || lower.includes('team')) targetSlug = 'team-agent';
-    else if (lower.includes('formation') || lower.includes('session') || lower.includes('catalogue'))
-      targetSlug = 'training-agent';
+    const targetSlug = this.resolveOrchestratorTargetSlug(taskDescription, payload);
 
     const execution = await this.executeAgent(
       targetSlug,
@@ -872,9 +987,10 @@ export class AiOrchestratorService {
     });
     const usageMap = new Map(usage.map((u) => [u.agentId, u._sum]));
 
+    const gwHealth = this.gateway?.getProviderHealth();
     return agents.map((a) => ({
       ...a,
-      openAiConfigured: Boolean(this.openai),
+      openAiConfigured: Boolean(gwHealth?.openai?.configured || gwHealth?.gemini?.configured),
       usage: {
         totalTokens: usageMap.get(a.id)?.totalTokens ?? 0,
         estimatedCostUsd: Number(usageMap.get(a.id)?.estimatedCostUsd ?? 0),
@@ -958,24 +1074,104 @@ export class AiOrchestratorService {
       throw new ForbiddenException('Not authorized to approve AI commercial outputs');
     }
 
-    await this.prisma.aiApproval.updateMany({
-      where: { executionId },
-      data: {
-        status: approve ? ApprovalStatus.APPROVED : ApprovalStatus.REJECTED,
-        reviewedById: user.id,
-        reviewedAt: new Date(),
+    const exec = await this.prisma.aiAgentExecution.findUnique({
+      where: { id: executionId },
+      include: {
+        agent: true,
+        approvals: { orderBy: { createdAt: 'desc' }, take: 1 },
       },
+    });
+    if (!exec) throw new NotFoundException('AI execution not found');
+    if (
+      exec.approvalStatus === ApprovalStatus.APPROVED ||
+      exec.approvalStatus === ApprovalStatus.REJECTED
+    ) {
+      throw new BadRequestException(`AI execution has already been ${exec.approvalStatus.toLowerCase()}`);
+    }
+
+    const approvalRecord = exec.approvals[0];
+    const proposed = (approvalRecord?.proposedPayloadJson as Record<string, any>) || {};
+    const actionKey = String(proposed.actionKey || '');
+    const actionPayload = (proposed.payload as Record<string, any>) || {};
+    const existingOutput = (exec.outputStructuredJson as Record<string, any>) || {};
+    let approvalOutcome: Record<string, unknown> = {
+      approved: approve,
+      reviewedByUserId: user.id,
+      reviewedAt: new Date().toISOString(),
+    };
+
+    if (approve) {
+      if (actionKey === 'create_internal_task') {
+        const createdTask = await this.prisma.task.create({
+          data: {
+            title: String(actionPayload.taskTitle || `Action approuvee IA: ${exec.agent?.name || 'Agent'}`),
+            description: `Generee apres approbation humaine de l'execution IA ${exec.id}`,
+            priority: PriorityLevel.HIGH,
+            customerId: actionPayload.customerId ? String(actionPayload.customerId) : null,
+            leadId: actionPayload.leadId ? String(actionPayload.leadId) : null,
+            creatorId: user.id,
+          },
+        });
+        approvalOutcome = { ...approvalOutcome, executedAction: actionKey, taskId: createdTask.id };
+      } else if (actionKey === 'write_customer_memory' && this.memory) {
+        const inputJson = (exec.inputPayloadJson as Record<string, any>) || {};
+        const mem = await this.memory.recordMemory({
+          customerId: actionPayload.customerId ? String(actionPayload.customerId) : undefined,
+          identityId: actionPayload.identityId ? String(actionPayload.identityId) : undefined,
+          channel: String(actionPayload.channel || 'AI_APPROVED'),
+          summary: String(inputJson.text || existingOutput.draftReply || 'Approved customer memory'),
+          createdByAgent: exec.agent?.slug || 'ai-approved',
+          sourceReference: exec.id,
+        });
+        approvalOutcome = { ...approvalOutcome, executedAction: actionKey, memoryEntryId: mem.id };
+      } else {
+        approvalOutcome = {
+          ...approvalOutcome,
+          executedAction: actionKey || 'human_signoff_recorded',
+          authorizedForExecution: true,
+        };
+      }
+    }
+
+    const updatedExec = await this.prisma.$transaction(async (tx) => {
+      await tx.aiApproval.updateMany({
+        where: { executionId },
+        data: {
+          status: approve ? ApprovalStatus.APPROVED : ApprovalStatus.REJECTED,
+          reviewedById: user.id,
+          reviewedAt: new Date(),
+        },
+      });
+
+      const updated = await tx.aiAgentExecution.update({
+        where: { id: executionId },
+        data: {
+          approvalStatus: approve ? ApprovalStatus.APPROVED : ApprovalStatus.REJECTED,
+          status: approve ? AiExecutionStatus.COMPLETED : AiExecutionStatus.BLOCKED_POLICY,
+          approvedById: user.id,
+          approvedAt: new Date(),
+          outputStructuredJson: {
+            ...existingOutput,
+            executedOnApproval: approve,
+            approvalOutcome,
+          } as any,
+        },
+      });
+
+      await tx.auditLog.create({
+        data: {
+          actorUserId: user.id,
+          action: approve ? 'AI_APPROVAL_GRANTED' : 'AI_APPROVAL_REJECTED',
+          entityType: 'AiAgentExecution',
+          entityId: executionId,
+          afterJson: approvalOutcome as any,
+        },
+      });
+
+      return updated;
     });
 
-    return this.prisma.aiAgentExecution.update({
-      where: { id: executionId },
-      data: {
-        approvalStatus: approve ? ApprovalStatus.APPROVED : ApprovalStatus.REJECTED,
-        status: approve ? AiExecutionStatus.COMPLETED : AiExecutionStatus.BLOCKED_POLICY,
-        approvedById: user.id,
-        approvedAt: new Date(),
-      },
-    });
+    return updatedExec;
   }
 
   async listAiApprovals(status?: ApprovalStatus) {
@@ -1136,6 +1332,22 @@ export class AiOrchestratorService {
 export class AiController {
   constructor(private readonly aiService: AiOrchestratorService) {}
 
+  private assertAgentModuleAccess(user: AuthenticatedUser, agentSlug: string) {
+    if (
+      user.roles.includes('SUPER_ADMIN') ||
+      user.roles.includes('COMPANY_OWNER') ||
+      user.permissions.includes('ai_agents:manage')
+    ) {
+      return;
+    }
+    const reqPerms = sharedPolicyGuard.getRequiredPermissionsForAgent(agentSlug);
+    if (reqPerms && !reqPerms.some((p) => user.permissions.includes(p))) {
+      throw new ForbiddenException(
+        `Agent '${agentSlug}' requires one of permissions: ${reqPerms.join(', ')}`,
+      );
+    }
+  }
+
   @Get('agents')
   @RequirePermissions('ai_agents:read')
   listAgents() {
@@ -1150,13 +1362,13 @@ export class AiController {
 
   @Patch('agents/:id')
   @RequirePermissions('ai_agents:manage')
-  updateAgent(@Param('id') id: string, @Body() body: Record<string, any>) {
-    return this.aiService.updateAgentConfig(id, body);
+  updateAgent(@Param('id') id: string, @Body() body: UpdateAgentConfigDto) {
+    return this.aiService.updateAgentConfig(id, body as any);
   }
 
   @Post('agents/:id/pause')
   @RequirePermissions('ai_agents:manage')
-  pauseAgent(@Param('id') id: string, @Body() body?: { reason?: string }) {
+  pauseAgent(@Param('id') id: string, @Body() body: PauseAgentDto) {
     return this.aiService.pauseAgent(id, body?.reason);
   }
 
@@ -1170,9 +1382,11 @@ export class AiController {
   @RequirePermissions('ai_agents:read')
   @ApiOperation({ summary: 'Route business prompt through Central AI Orchestrator to specialized agent' })
   orchestrate(
-    @Body() body: { task: string; payload?: Record<string, any> },
+    @Body() body: OrchestrateAiDto,
     @CurrentUser() user: AuthenticatedUser,
   ) {
+    const targetSlug = this.aiService.resolveOrchestratorTargetSlug(body.task, body.payload);
+    this.assertAgentModuleAccess(user, targetSlug);
     return this.aiService.orchestrate(body.task, body.payload || {}, user.id);
   }
 
@@ -1183,6 +1397,7 @@ export class AiController {
     @Body() body: Record<string, any>,
     @CurrentUser() user: AuthenticatedUser,
   ) {
+    this.assertAgentModuleAccess(user, slug);
     return this.aiService.executeAgent(slug, body, user.id);
   }
 
@@ -1199,7 +1414,7 @@ export class AiController {
   @RequirePermissions('ai_agents:read')
   reviewExecution(
     @Param('id') id: string,
-    @Body() body: { approve: boolean },
+    @Body() body: ReviewAiExecutionDto,
     @CurrentUser() user: AuthenticatedUser,
   ) {
     return this.aiService.reviewExecutionApproval(id, user, Boolean(body.approve));
@@ -1209,7 +1424,7 @@ export class AiController {
   @RequirePermissions('ai_agents:read')
   handoverExecution(
     @Param('id') id: string,
-    @Body() body: { reason?: string },
+    @Body() body: HandoverAiExecutionDto,
     @CurrentUser() user: AuthenticatedUser,
   ) {
     return this.aiService.handoverExecutionToHuman(id, body?.reason, user);
@@ -1230,7 +1445,7 @@ export class AiController {
   @Post('knowledge')
   @RequirePermissions('ai_agents:manage')
   upsertKnowledge(
-    @Body() body: Record<string, any>,
+    @Body() body: UpsertKnowledgeDocDto,
     @CurrentUser() user: AuthenticatedUser,
   ) {
     return this.aiService.upsertKnowledgeDocument(body as any, user.id);

@@ -7,6 +7,7 @@ import {
   clearSessionTokens,
   getStoredAccessToken,
   getStoredRefreshToken,
+  refreshSessionOnce,
   storeSessionTokens,
 } from './api';
 
@@ -23,7 +24,11 @@ export interface UserSession {
 interface AuthContextValue {
   user: UserSession | null;
   loading: boolean;
-  login: (email: string, password: string, totpCode?: string) => Promise<{ mfaRequired: boolean }>;
+  login: (
+    email: string,
+    password: string,
+    totpCode?: string,
+  ) => Promise<{ mfaRequired: boolean; user?: UserSession | null }>;
   logout: () => Promise<void>;
   refreshProfile: () => Promise<void>;
   hasPermission: (perm: string) => boolean;
@@ -48,7 +53,13 @@ export function AppProviders({ children }: { children: React.ReactNode }) {
   const [loading, setLoading] = useState(true);
 
   const refreshProfile = async () => {
-    const token = getStoredAccessToken();
+    let token = getStoredAccessToken();
+    if (!token && getStoredRefreshToken()) {
+      const refreshed = await refreshSessionOnce();
+      if (refreshed) {
+        token = getStoredAccessToken();
+      }
+    }
     if (!token) {
       setUser(null);
       setLoading(false);
@@ -57,9 +68,12 @@ export function AppProviders({ children }: { children: React.ReactNode }) {
     try {
       const res = await apiFetch<UserSession>('/auth/me');
       setUser(res.data);
-    } catch {
-      clearSessionTokens();
-      setUser(null);
+    } catch (err) {
+      const status = (err as { status?: number })?.status;
+      if (status === 401 || status === 403 || !getStoredAccessToken()) {
+        clearSessionTokens();
+        setUser(null);
+      }
     } finally {
       setLoading(false);
     }
@@ -90,8 +104,9 @@ export function AppProviders({ children }: { children: React.ReactNode }) {
     if (res.data.accessToken && res.data.refreshToken && res.data.user) {
       storeSessionTokens(res.data.accessToken, res.data.refreshToken);
       setUser(res.data.user);
+      return { mfaRequired: false, user: res.data.user };
     }
-    return { mfaRequired: false };
+    return { mfaRequired: false, user: null };
   };
 
   const logout = async () => {

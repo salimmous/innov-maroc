@@ -1,7 +1,7 @@
 # INNOV MAROC Business OS - Autonomous AI Agent Platform
 
-## 1. Central Orchestrator & 17 Specialized Domain Agents
-Implemented in `apps/api/src/modules/ai/ai.module.ts`, sharing authorized Customer 360 context and the 8-section verified `knowledge_documents` RAG store:
+## 1. Unified Orchestration & 24 Specialized Personas Mapped to 7 Core Workforce Agents
+Implemented across `apps/api/src/modules/ai/` (`AiWorkforceService`, `AiOrchestratorService`, `AiPolicyGuardService`, `AiModelGatewayService`, `CustomerMemoryService`), sharing authorized Customer 360 context and the verified `knowledge_documents` RAG store (see [docs/AI_WORKFORCE.md](docs/AI_WORKFORCE.md)):
 
 1. `central-orchestrator` (`LEVEL_3_CONTROLLED_AUTONOMY`): Routes prompts/events, enforces CNDP PII redaction and approval gates.
 2. `email-agent` (`LEVEL_2_SUPERVISED`): Classifies Outlook threads, summarizes context, drafts replies.

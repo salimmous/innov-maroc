@@ -1,6 +1,8 @@
 import {
+  BadRequestException,
   Body,
   Controller,
+  ForbiddenException,
   Get,
   Injectable,
   Module,
@@ -34,6 +36,8 @@ import {
   RequirePermissions,
 } from '../../common/decorators/auth.decorators';
 import { JwtAuthGuard, PermissionsGuard } from '../../common/guards/rbac.guards';
+import { Cron, CronExpression } from '@nestjs/schedule';
+import { EscalateActionDto, ResolveAlertDto } from './dto/reports.dto';
 
 export type ExecutivePersona =
   | 'CEO'
@@ -70,6 +74,26 @@ export interface ProactiveActionAlert {
 export class ReportsService {
   constructor(private readonly prisma: PrismaService) {}
 
+  @Cron(CronExpression.EVERY_5_MINUTES)
+  async sweepOverdueInvoices(): Promise<void> {
+    await this.prisma.invoice.updateMany({
+      where: {
+        deletedAt: null,
+        invoiceType: InvoiceType.INVOICE,
+        status: {
+          in: [
+            InvoiceStatus.ISSUED,
+            InvoiceStatus.SENT,
+            InvoiceStatus.PARTIALLY_PAID,
+          ],
+        },
+        dueDate: { lt: new Date() },
+        balanceDueMad: { gt: 0 },
+      },
+      data: { status: InvoiceStatus.OVERDUE },
+    });
+  }
+
   private resolvePersona(user: AuthenticatedUser): ExecutivePersona {
     if (
       user.roles.includes('SUPER_ADMIN') ||
@@ -79,7 +103,7 @@ export class ReportsService {
     }
     if (user.roles.includes('FINANCE')) return 'FINANCE';
     if (user.roles.includes('TRAINING_MANAGER')) return 'TRAINING_MANAGER';
-    if (user.roles.includes('SALES_MANAGER') || user.roles.includes('MARKETING')) {
+    if (user.roles.includes('MANAGER') || user.roles.includes('SALES_MANAGER') || user.roles.includes('MARKETING')) {
       return 'MANAGER';
     }
     if (user.roles.includes('COMMERCIAL')) return 'COMMERCIAL';
@@ -99,24 +123,8 @@ export class ReportsService {
     const isDirector =
       user.roles.includes('SUPER_ADMIN') || user.roles.includes('COMPANY_OWNER');
     const canSeeFinance = isDirector || user.permissions.includes('finance:read');
-
-    // Sweep overdue invoices dynamically so executive view is always accurate
-    await this.prisma.invoice.updateMany({
-      where: {
-        deletedAt: null,
-        invoiceType: InvoiceType.INVOICE,
-        status: {
-          in: [
-            InvoiceStatus.ISSUED,
-            InvoiceStatus.SENT,
-            InvoiceStatus.PARTIALLY_PAID,
-          ],
-        },
-        dueDate: { lt: now },
-        balanceDueMad: { gt: 0 },
-      },
-      data: { status: InvoiceStatus.OVERDUE },
-    });
+    const canSeeCrm = isDirector || canSeeFinance || user.permissions.includes('crm:read');
+    const canSeeComms = isDirector || user.permissions.includes('communications:read');
 
     const [
       totalLeads,
@@ -356,53 +364,90 @@ export class ReportsService {
     const sourceNameMap = new Map(sources.map((s) => [s.id, s.name]));
     const catNameMap = new Map(categories.map((c) => [c.id, c.name]));
 
-    // Employee performance & workload computation
-    const employeePerformance = await Promise.all(
-      employees.map(async (emp) => {
-        const [assignedLeads, openTasks, overdueTasks, wonDeals] = await Promise.all([
-          this.prisma.lead.count({ where: { ownerId: emp.userId, deletedAt: null } }),
-          this.prisma.task.count({
-            where: {
-              assigneeId: emp.userId,
-              deletedAt: null,
-              status: { in: [TaskStatus.TODO, TaskStatus.IN_PROGRESS, TaskStatus.OVERDUE] },
-            },
-          }),
-          this.prisma.task.count({
-            where: {
-              assigneeId: emp.userId,
-              deletedAt: null,
-              status: { in: [TaskStatus.TODO, TaskStatus.IN_PROGRESS, TaskStatus.OVERDUE] },
-              dueAt: { lt: now },
-            },
-          }),
-          this.prisma.deal.count({
-            where: { ownerId: emp.userId, status: 'WON', deletedAt: null },
-          }),
-        ]);
-        const capacity = Math.max(1, emp.workloadCapacity || 40);
-        const workloadPercent = Math.min(
-          100,
-          Math.round(((openTasks * 3 + assignedLeads) / capacity) * 100),
-        );
-        return {
-          employeeId: emp.id,
-          userId: emp.userId,
-          employeeCode: emp.employeeCode,
-          name: `${emp.user.firstName} ${emp.user.lastName}`.trim(),
-          email: emp.user.email,
-          jobPosition: emp.jobPosition,
-          department: emp.department?.name || 'Direction & Transverse',
-          roleCode: emp.primaryRole?.code || 'EMPLOYEE',
-          assignedLeads,
-          openTasks,
-          overdueTasks,
-          wonDeals,
-          workloadCapacity: capacity,
-          workloadPercent,
-        };
-      }),
+    const stageAmounts = canSeeCrm
+      ? await this.prisma.opportunity.groupBy({
+          by: ['stageId'],
+          where: { deletedAt: null, status: 'OPEN', stageId: { not: null } },
+          _sum: { amountMad: true },
+        })
+      : [];
+    const stageAmountMap = new Map(
+      stageAmounts
+        .filter((s) => s.stageId)
+        .map((s) => [String(s.stageId), Number(s._sum.amountMad ?? 0)]),
     );
+
+    // Batch employee performance & workload computation (eliminates 4xN N+1 queries)
+    const empUserIds = employees.map((e) => e.userId);
+    const [empLeadsGrp, empOpenTasksGrp, empOverdueGrp, empWonDealsGrp] =
+      empUserIds.length > 0
+        ? await Promise.all([
+            this.prisma.lead.groupBy({
+              by: ['ownerId'],
+              where: { ownerId: { in: empUserIds }, deletedAt: null },
+              _count: { _all: true },
+            }),
+            this.prisma.task.groupBy({
+              by: ['assigneeId'],
+              where: {
+                assigneeId: { in: empUserIds },
+                deletedAt: null,
+                status: { in: [TaskStatus.TODO, TaskStatus.IN_PROGRESS, TaskStatus.OVERDUE] },
+              },
+              _count: { _all: true },
+            }),
+            this.prisma.task.groupBy({
+              by: ['assigneeId'],
+              where: {
+                assigneeId: { in: empUserIds },
+                deletedAt: null,
+                status: { in: [TaskStatus.TODO, TaskStatus.IN_PROGRESS, TaskStatus.OVERDUE] },
+                dueAt: { lt: now },
+              },
+              _count: { _all: true },
+            }),
+            this.prisma.deal.groupBy({
+              by: ['ownerId'],
+              where: { ownerId: { in: empUserIds }, status: 'WON', deletedAt: null },
+              _count: { _all: true },
+            }),
+          ])
+        : [[], [], [], []];
+
+    const toCountMap = <T extends Record<string, any>>(rows: T[], key: keyof T) =>
+      new Map(rows.filter((r) => r[key]).map((r) => [String(r[key]), Number(r._count?._all ?? 0)]));
+    const empLeadsMap = toCountMap(empLeadsGrp, 'ownerId');
+    const empOpenMap = toCountMap(empOpenTasksGrp, 'assigneeId');
+    const empOverdueMap = toCountMap(empOverdueGrp, 'assigneeId');
+    const empWonMap = toCountMap(empWonDealsGrp, 'ownerId');
+
+    const employeePerformance = employees.map((emp) => {
+      const assignedLeads = empLeadsMap.get(emp.userId) ?? 0;
+      const openTasks = empOpenMap.get(emp.userId) ?? 0;
+      const overdueTasks = empOverdueMap.get(emp.userId) ?? 0;
+      const wonDeals = empWonMap.get(emp.userId) ?? 0;
+      const capacity = Math.max(1, emp.workloadCapacity || 40);
+      const workloadPercent = Math.min(
+        100,
+        Math.round(((openTasks * 3 + assignedLeads) / capacity) * 100),
+      );
+      return {
+        employeeId: emp.id,
+        userId: emp.userId,
+        employeeCode: emp.employeeCode,
+        name: `${emp.user.firstName} ${emp.user.lastName}`.trim(),
+        email: emp.user.email,
+        jobPosition: emp.jobPosition,
+        department: emp.department?.name || 'Direction & Transverse',
+        roleCode: emp.primaryRole?.code || 'EMPLOYEE',
+        assignedLeads,
+        openTasks,
+        overdueTasks,
+        wonDeals,
+        workloadCapacity: capacity,
+        workloadPercent,
+      };
+    });
 
     // Finance metrics & 6-month revenue evolution (gated by finance permission)
     let financeBlock: Record<string, number> | null = null;
@@ -896,22 +941,30 @@ export class ReportsService {
         automationExecutionsInRange: automationRunsCount,
       },
       finance: financeBlock,
-      actionCenter,
+      actionCenter:
+        canSeeComms || canSeeCrm
+          ? actionCenter
+          : actionCenter.filter((i: any) => i.category === 'WORKLOAD' || i.category === 'TRAINING'),
       performance: {
         revenueEvolution,
         salesPipeline: {
-          stages: pipelines[0]?.stages || [],
-          likelyOpportunities: openOpportunities.map((op) => ({
-            id: op.id,
-            reference: op.reference,
-            title: op.title,
-            customerName: op.customer?.displayName || '-',
-            customerId: op.customer?.id || null,
-            stageName: op.stage?.name || 'Qualification',
-            amountMad: Number(op.amountMad),
-            probability: op.probability,
-            ownerName: op.owner ? `${op.owner.firstName} ${op.owner.lastName}` : '-',
+          stages: (pipelines[0]?.stages || []).map((st: any) => ({
+            ...st,
+            totalAmountMad: canSeeFinance ? (stageAmountMap.get(st.id) ?? 0) : null,
           })),
+          likelyOpportunities: canSeeCrm
+            ? openOpportunities.map((op) => ({
+                id: op.id,
+                reference: op.reference,
+                title: op.title,
+                customerName: op.customer?.displayName || '-',
+                customerId: op.customer?.id || null,
+                stageName: op.stage?.name || 'Qualification',
+                amountMad: canSeeFinance ? Number(op.amountMad) : null,
+                probability: op.probability,
+                ownerName: op.owner ? `${op.owner.firstName} ${op.owner.lastName}` : '-',
+              }))
+            : [],
         },
         trainingPerformance: {
           upcomingSessions: upcomingSessionsList.length,
@@ -1006,7 +1059,18 @@ export class ReportsService {
     return task;
   }
 
-  async getAnalyticalSummary() {
+  async getAnalyticalSummary(user?: AuthenticatedUser) {
+    const canSeeFinance =
+      !user ||
+      user.roles.includes('SUPER_ADMIN') ||
+      user.roles.includes('COMPANY_OWNER') ||
+      user.permissions.includes('finance:read');
+    const canSeeMarketing =
+      !user ||
+      user.roles.includes('SUPER_ADMIN') ||
+      user.roles.includes('COMPANY_OWNER') ||
+      user.permissions.includes('marketing:read');
+
     const [
       sessionsCount,
       registrationsCount,
@@ -1024,30 +1088,40 @@ export class ReportsService {
       this.prisma.attendanceRecord.count({ where: { morningState: 'PRESENT' } }),
       this.prisma.attendanceRecord.count(),
       this.prisma.trainingEvaluation.aggregate({ _avg: { overallRating: true } }),
-      this.prisma.invoice.count({ where: { deletedAt: null, status: InvoiceStatus.PAID } }),
-      this.prisma.invoice.count({ where: { deletedAt: null, status: InvoiceStatus.OVERDUE } }),
-      this.prisma.payment.aggregate({
-        where: { verificationStatus: PaymentVerificationStatus.VERIFIED },
-        _sum: { amountMad: true },
-      }),
-      this.prisma.invoice.aggregate({
-        where: { deletedAt: null, balanceDueMad: { gt: 0 } },
-        _sum: { balanceDueMad: true },
-      }),
-      this.prisma.campaign.findMany({
-        select: {
-          id: true,
-          name: true,
-          status: true,
-          totalRecipients: true,
-          deliveredCount: true,
-          openedCount: true,
-          clickedCount: true,
-          unsubscribedCount: true,
-        },
-        orderBy: { createdAt: 'desc' },
-        take: 20,
-      }),
+      canSeeFinance
+        ? this.prisma.invoice.count({ where: { deletedAt: null, status: InvoiceStatus.PAID } })
+        : Promise.resolve(0),
+      canSeeFinance
+        ? this.prisma.invoice.count({ where: { deletedAt: null, status: InvoiceStatus.OVERDUE } })
+        : Promise.resolve(0),
+      canSeeFinance
+        ? this.prisma.payment.aggregate({
+            where: { verificationStatus: PaymentVerificationStatus.VERIFIED },
+            _sum: { amountMad: true },
+          })
+        : Promise.resolve({ _sum: { amountMad: null } }),
+      canSeeFinance
+        ? this.prisma.invoice.aggregate({
+            where: { deletedAt: null, balanceDueMad: { gt: 0 } },
+            _sum: { balanceDueMad: true },
+          })
+        : Promise.resolve({ _sum: { balanceDueMad: null } }),
+      canSeeMarketing
+        ? this.prisma.campaign.findMany({
+            select: {
+              id: true,
+              name: true,
+              status: true,
+              totalRecipients: true,
+              deliveredCount: true,
+              openedCount: true,
+              clickedCount: true,
+              unsubscribedCount: true,
+            },
+            orderBy: { createdAt: 'desc' },
+            take: 20,
+          })
+        : Promise.resolve([]),
     ]);
 
     return {
@@ -1062,12 +1136,14 @@ export class ReportsService {
           ? Number(evaluationsAgg._avg.overallRating.toFixed(2))
           : null,
       },
-      finance: {
-        paidInvoicesCount,
-        overdueInvoicesCount,
-        verifiedRevenueMad: Number(verifiedPaymentsAgg._sum.amountMad ?? 0),
-        outstandingBalanceMad: Number(outstandingAgg._sum.balanceDueMad ?? 0),
-      },
+      finance: canSeeFinance
+        ? {
+            paidInvoicesCount,
+            overdueInvoicesCount,
+            verifiedRevenueMad: Number(verifiedPaymentsAgg._sum.amountMad ?? 0),
+            outstandingBalanceMad: Number(outstandingAgg._sum.balanceDueMad ?? 0),
+          }
+        : null,
       marketing: {
         campaigns,
       },
@@ -1109,15 +1185,33 @@ export class ReportsService {
     return Buffer.from(pdf, 'utf8');
   }
 
-  async exportReport(domain: string, format: 'csv' | 'xlsx' | 'pdf') {
+  async exportReport(
+    domain: string,
+    format: 'csv' | 'xlsx' | 'pdf',
+    from?: string,
+    to?: string,
+  ) {
     const rows: string[][] = [];
     let title = 'Rapport INNOV MAROC Business OS';
+    const parsedFrom = from ? new Date(from) : undefined;
+    const parsedTo = to ? new Date(`${to}T23:59:59.999Z`) : undefined;
+    const dateFilter =
+      (parsedFrom && !Number.isNaN(parsedFrom.getTime())) ||
+      (parsedTo && !Number.isNaN(parsedTo.getTime()))
+        ? {
+            ...(parsedFrom && !Number.isNaN(parsedFrom.getTime()) ? { gte: parsedFrom } : {}),
+            ...(parsedTo && !Number.isNaN(parsedTo.getTime()) ? { lte: parsedTo } : {}),
+          }
+        : undefined;
 
     if (domain === 'finance') {
       title = 'Rapport Financier Factures - INNOV MAROC';
       rows.push(['Reference', 'Client', 'Total TTC (MAD)', 'Paye Verifie (MAD)', 'Reste (MAD)', 'Statut']);
       const invoices = await this.prisma.invoice.findMany({
-        where: { deletedAt: null },
+        where: {
+          deletedAt: null,
+          ...(dateFilter ? { issueDate: dateFilter } : {}),
+        },
         include: { customer: true },
         orderBy: { issueDate: 'desc' },
         take: 500,
@@ -1136,7 +1230,10 @@ export class ReportsService {
       title = 'Rapport Sessions Formation - INNOV MAROC';
       rows.push(['Reference', 'Programme', 'Debut', 'Fin', 'Capacite', 'Inscrits', 'Statut']);
       const sessions = await this.prisma.trainingSession.findMany({
-        where: { deletedAt: null },
+        where: {
+          deletedAt: null,
+          ...(dateFilter ? { startDate: dateFilter } : {}),
+        },
         include: { programme: true, _count: { select: { registrations: true } } },
         orderBy: { startDate: 'desc' },
         take: 500,
@@ -1156,7 +1253,11 @@ export class ReportsService {
       title = 'Rapport Commercial Leads - INNOV MAROC';
       rows.push(['Reference', 'Nom', 'Societe', 'Email', 'Telephone', 'Priorite', 'Statut', 'Score']);
       const leads = await this.prisma.lead.findMany({
-        where: { deletedAt: null, status: { not: LeadStatus.MERGED } },
+        where: {
+          deletedAt: null,
+          status: { not: LeadStatus.MERGED },
+          ...(dateFilter ? { createdAt: dateFilter } : {}),
+        },
         orderBy: { createdAt: 'desc' },
         take: 500,
       });
@@ -1174,10 +1275,17 @@ export class ReportsService {
       }
     }
 
+    const safeDomain =
+      domain === 'finance' || domain === 'training' ? domain : 'commercial';
+    const safeCell = (val: unknown) => {
+      const str = String(val ?? '');
+      return /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+    };
+
     if (format === 'pdf') {
       const lines = rows.map((r) => r.join(' | '));
       return {
-        filename: `innov-maroc-${domain}.pdf`,
+        filename: `innov-maroc-${safeDomain}.pdf`,
         mimeType: 'application/pdf',
         buffer: this.buildMinimalPdf(title, lines),
       };
@@ -1190,7 +1298,7 @@ export class ReportsService {
             `<Row>${r
               .map(
                 (cell) =>
-                  `<Cell><Data ss:Type="String">${String(cell)
+                  `<Cell><Data ss:Type="String">${safeCell(cell)
                     .replace(/&/g, '&amp;')
                     .replace(/</g, '&lt;')
                     .replace(/>/g, '&gt;')}</Data></Cell>`,
@@ -1202,20 +1310,20 @@ export class ReportsService {
 <?mso-application progid="Excel.Sheet"?>
 <Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet"
  xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
- <Worksheet ss:Name="${domain}"><Table>${xmlRows}</Table></Worksheet>
+ <Worksheet ss:Name="${safeDomain}"><Table>${xmlRows}</Table></Worksheet>
 </Workbook>`;
       return {
-        filename: `innov-maroc-${domain}.xls`,
+        filename: `innov-maroc-${safeDomain}.xls`,
         mimeType: 'application/vnd.ms-excel',
         buffer: Buffer.from(workbook, 'utf8'),
       };
     }
 
     const csv = rows
-      .map((r) => r.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(','))
+      .map((r) => r.map((c) => `"${safeCell(c).replace(/"/g, '""')}"`).join(','))
       .join('\n');
     return {
-      filename: `innov-maroc-${domain}.csv`,
+      filename: `innov-maroc-${safeDomain}.csv`,
       mimeType: 'text/csv; charset=utf-8',
       buffer: Buffer.from(csv, 'utf8'),
     };
@@ -1710,31 +1818,31 @@ export class ReportsController {
   }
 
   @Post('alerts/:alertKey/resolve')
-  @RequirePermissions('dashboard:read')
+  @RequirePermissions('crm:write')
   resolveAlert(
     @Param('alertKey') alertKey: string,
-    @Body() body: { status: 'OPEN' | 'ACKNOWLEDGED' | 'RESOLVED'; bucket?: string; severity?: string; notes?: string },
+    @Body() body: ResolveAlertDto,
     @CurrentUser() user: AuthenticatedUser,
   ) {
     return this.reportsService.updateLossPreventionAlertResolution(alertKey, body, user.id);
   }
 
   @Post('intelligent-ops/escalate')
-  @RequirePermissions('tasks:write')
+  @RequirePermissions('crm:write')
   @ApiOperation({
     summary: 'Escalate a detected business alert into an assigned follow-up Task and Notification',
   })
   escalate(
     @CurrentUser() user: AuthenticatedUser,
-    @Body() body: Record<string, any>,
+    @Body() body: EscalateActionDto,
   ) {
-    return this.reportsService.escalateActionItem(user, body as any);
+    return this.reportsService.escalateActionItem(user, body);
   }
 
   @Get('analytics')
   @RequirePermissions('reports:read')
-  analytics() {
-    return this.reportsService.getAnalyticalSummary();
+  analytics(@CurrentUser() user: AuthenticatedUser) {
+    return this.reportsService.getAnalyticalSummary(user);
   }
 
   @Get('export')
@@ -1743,9 +1851,21 @@ export class ReportsController {
   async exportFile(
     @Query('domain') domain = 'commercial',
     @Query('format') format: 'csv' | 'xlsx' | 'pdf' = 'csv',
+    @Query('from') from: string | undefined,
+    @Query('to') to: string | undefined,
+    @CurrentUser() user: AuthenticatedUser,
     @Res() res: Response,
   ) {
-    const out = await this.reportsService.exportReport(domain, format);
+    const allowedDomains = new Set(['commercial', 'training', 'finance']);
+    if (!allowedDomains.has(domain)) {
+      throw new BadRequestException('Invalid export domain (allowed: commercial, training, finance)');
+    }
+    const isDirector =
+      user.roles.includes('SUPER_ADMIN') || user.roles.includes('COMPANY_OWNER');
+    if (domain === 'finance' && !isDirector && !user.permissions.includes('finance:read')) {
+      throw new ForbiddenException('Exporting finance reports requires finance:read permission');
+    }
+    const out = await this.reportsService.exportReport(domain, format, from, to);
     res.setHeader('Content-Type', out.mimeType);
     res.setHeader('Content-Disposition', `attachment; filename="${out.filename}"`);
     res.send(out.buffer);

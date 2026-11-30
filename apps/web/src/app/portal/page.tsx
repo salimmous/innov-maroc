@@ -9,7 +9,10 @@ import {
   formatMad,
 } from '@/components/ui/primitives';
 
-const API_BASE = process.env.NEXT_PUBLIC_API_BASE_URL || 'http://localhost:4000/api/v1';
+const API_BASE =
+  process.env.NEXT_PUBLIC_API_URL ||
+  process.env.NEXT_PUBLIC_API_BASE_URL ||
+  'http://localhost:4000/api/v1';
 
 type PortalTab =
   | 'company'
@@ -28,11 +31,30 @@ async function portalFetch(path: string, token: string, init?: RequestInit) {
       ...(init?.headers || {}),
     },
   });
-  const json = await res.json();
-  if (!res.ok || json.success === false) {
-    throw new Error(json.error?.message || `Erreur Portail (${res.status})`);
+  const json = await res.json().catch(() => null);
+  if (!res.ok || !json || json.success === false) {
+    throw new Error(json?.error?.message || `Erreur Portail (${res.status})`);
   }
   return json.data;
+}
+
+async function portalDownload(path: string, token: string, filename: string) {
+  const res = await fetch(`${API_BASE}${path}`, {
+    headers: { 'x-portal-token': token },
+  });
+  if (!res.ok) {
+    const errJson = await res.json().catch(() => null);
+    throw new Error(errJson?.error?.message || `Telechargement impossible (${res.status})`);
+  }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
 }
 
 function CustomerPortalInner() {
@@ -46,6 +68,7 @@ function CustomerPortalInner() {
   const [error, setError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [tab, setTab] = useState<PortalTab>('company');
+  const [ticketReplies, setTicketReplies] = useState<Record<string, string>>({});
 
   const [profileForm, setProfileForm] = useState({
     billingPhone: '',
@@ -86,12 +109,50 @@ function CustomerPortalInner() {
   };
 
   useEffect(() => {
-    if (queryToken) {
-      setTokenInput(queryToken);
-      setActiveToken(queryToken);
-      loadDashboard(queryToken);
+    let resolved = queryToken;
+    if (typeof window !== 'undefined') {
+      const hash = window.location.hash || '';
+      if (hash.startsWith('#')) {
+        const hashParams = new URLSearchParams(hash.slice(1));
+        const hashToken = hashParams.get('token');
+        if (hashToken) {
+          resolved = hashToken;
+        }
+      }
+      if (resolved) {
+        window.history.replaceState(null, '', '/portal');
+      }
+    }
+    if (resolved) {
+      setTokenInput(resolved);
+      setActiveToken(resolved);
+      loadDashboard(resolved);
     }
   }, [queryToken]);
+
+  const handleDownload = async (path: string, filename: string) => {
+    try {
+      await portalDownload(path, activeToken, filename);
+    } catch (err) {
+      setFeedback((err as Error).message);
+    }
+  };
+
+  const handleTicketReply = async (ticketId: string) => {
+    const content = (ticketReplies[ticketId] || '').trim();
+    if (!content) return;
+    try {
+      await portalFetch(`/portal/tickets/${ticketId}/messages`, activeToken, {
+        method: 'POST',
+        body: JSON.stringify({ content }),
+      });
+      setTicketReplies((prev) => ({ ...prev, [ticketId]: '' }));
+      setFeedback('Reponse ajoutee au ticket support.');
+      await loadDashboard(activeToken);
+    } catch (err) {
+      setFeedback((err as Error).message);
+    }
+  };
 
   const handleProfileUpdate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -401,6 +462,21 @@ function CustomerPortalInner() {
                       header: 'Statut',
                       render: (q: any) => <StatusTag tone="brand" label={q.status} />,
                     },
+                    {
+                      key: 'pdf',
+                      header: 'Document',
+                      render: (q: any) => (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleDownload(`/portal/quotations/${q.id}/pdf`, `${q.reference || 'devis'}.pdf`)
+                          }
+                          className="rounded-control border border-control bg-canvas px-2.5 py-1 text-[11px] font-medium text-ink hover:bg-elevated"
+                        >
+                          Devis PDF
+                        </button>
+                      ),
+                    },
                   ]}
                 />
 
@@ -446,6 +522,74 @@ function CustomerPortalInner() {
                         />
                       ),
                     },
+                    {
+                      key: 'pdf',
+                      header: 'Document',
+                      render: (inv: any) => (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleDownload(`/portal/invoices/${inv.id}/pdf`, `${inv.reference || 'facture'}.pdf`)
+                          }
+                          className="rounded-control border border-control bg-canvas px-2.5 py-1 text-[11px] font-medium text-ink hover:bg-elevated"
+                        >
+                          Facture PDF
+                        </button>
+                      ),
+                    },
+                  ]}
+                />
+
+                <EnterpriseDataTable
+                  caption="Vos reglements et recus"
+                  rows={portalData.payments || []}
+                  columns={[
+                    {
+                      key: 'reference',
+                      header: 'Reglement',
+                      render: (p: any) => (
+                        <span className="font-mono text-xs font-semibold text-ink">
+                          {p.reference}
+                        </span>
+                      ),
+                    },
+                    {
+                      key: 'amountMad',
+                      header: 'Montant',
+                      render: (p: any) => (
+                        <span className="font-mono text-xs text-ink">
+                          {formatMad(p.amountMad)}
+                        </span>
+                      ),
+                    },
+                    {
+                      key: 'verificationStatus',
+                      header: 'Statut',
+                      render: (p: any) => (
+                        <StatusTag
+                          tone={p.verificationStatus === 'VERIFIED' ? 'ok' : 'warn'}
+                          label={p.verificationStatus || p.paymentMethod || 'ENREGISTRE'}
+                        />
+                      ),
+                    },
+                    {
+                      key: 'receipt',
+                      header: 'Recu',
+                      render: (p: any) => (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleDownload(
+                              `/portal/payments/${p.id}/receipt-pdf`,
+                              `${p.reference || 'recu'}.pdf`,
+                            )
+                          }
+                          className="rounded-control border border-control bg-canvas px-2.5 py-1 text-[11px] font-medium text-ink hover:bg-elevated"
+                        >
+                          Recu PDF
+                        </button>
+                      ),
+                    },
                   ]}
                 />
               </div>
@@ -488,7 +632,21 @@ function CustomerPortalInner() {
                     header: 'Certificat',
                     render: (r: any) =>
                       r.certificate ? (
-                        <StatusTag tone="ok" label={r.certificate.certificateNumber} />
+                        <div className="flex items-center gap-2">
+                          <StatusTag tone="ok" label={r.certificate.certificateNumber} />
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleDownload(
+                                `/portal/certificates/${r.certificate.id}/pdf`,
+                                `${r.certificate.certificateNumber || 'certificat'}.pdf`,
+                              )
+                            }
+                            className="rounded-control border border-control bg-canvas px-2 py-0.5 text-[11px] font-medium text-ink hover:bg-elevated"
+                          >
+                            PDF
+                          </button>
+                        </div>
                       ) : (
                         <StatusTag tone="neutral" label={r.status} />
                       ),
@@ -518,6 +676,24 @@ function CustomerPortalInner() {
                     key: 'filename',
                     header: 'Fichier',
                     render: (d: any) => <span className="font-mono text-xs text-muted">{d.filename}</span>,
+                  },
+                  {
+                    key: 'download',
+                    header: 'Action',
+                    render: (d: any) => (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleDownload(
+                            `/portal/documents/${d.id}/download`,
+                            d.filename || d.title || 'document',
+                          )
+                        }
+                        className="rounded-control border border-control bg-canvas px-2.5 py-1 text-[11px] font-medium text-ink hover:bg-elevated"
+                      >
+                        Telecharger
+                      </button>
+                    ),
                   },
                 ]}
               />
@@ -680,8 +856,34 @@ function CustomerPortalInner() {
                     },
                     {
                       key: 'subject',
-                      header: 'Sujet',
-                      render: (t: any) => <span className="text-xs text-ink">{t.subject}</span>,
+                      header: 'Sujet & messages',
+                      render: (t: any) => (
+                        <div className="space-y-1.5">
+                          <span className="text-xs font-medium text-ink block">{t.subject}</span>
+                          {t.description && (
+                            <p className="text-[11px] text-muted m-0">{t.description}</p>
+                          )}
+                          <div className="flex gap-1.5">
+                            <input
+                              type="text"
+                              value={ticketReplies[t.id] || ''}
+                              onChange={(e) =>
+                                setTicketReplies((prev) => ({ ...prev, [t.id]: e.target.value }))
+                              }
+                              placeholder="Repondre sur ce ticket..."
+                              className="flex-1 rounded-control border border-control bg-canvas px-2 py-1 text-[11px] text-ink"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => handleTicketReply(t.id)}
+                              disabled={!(ticketReplies[t.id] || '').trim()}
+                              className="rounded-control border border-control bg-surface px-2.5 py-1 text-[11px] font-medium text-ink hover:bg-elevated disabled:opacity-50"
+                            >
+                              Envoyer
+                            </button>
+                          </div>
+                        </div>
+                      ),
                     },
                     {
                       key: 'status',

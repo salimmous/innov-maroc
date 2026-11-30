@@ -4,13 +4,17 @@ import {
   Controller,
   Get,
   Injectable,
+  Logger,
   Module,
   NotFoundException,
+  OnModuleInit,
   Param,
   Post,
   Query,
+  Res,
   UseGuards,
 } from '@nestjs/common';
+import { Cron, CronExpression } from '@nestjs/schedule';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import {
   CampaignRecipientStatus,
@@ -18,7 +22,9 @@ import {
   CampaignTriggerType,
   Prisma,
 } from '@prisma/client';
-import { randomBytes } from 'node:crypto';
+import { Response } from 'express';
+import { createHash, randomBytes } from 'node:crypto';
+import * as nodemailer from 'nodemailer';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import {
   AuthenticatedUser,
@@ -28,13 +34,185 @@ import {
 } from '../../common/decorators/auth.decorators';
 import { JwtAuthGuard, PermissionsGuard } from '../../common/guards/rbac.guards';
 import { JobsService } from '../jobs/jobs.module';
+import {
+  CreateCampaignDto,
+  CreateMarketingSegmentDto,
+  CreateMarketingTemplateDto,
+  RecordBounceDto,
+} from './dto/marketing.dto';
+
+function escapeHtmlText(input: string): string {
+  return String(input)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
 
 @Injectable()
-export class MarketingService {
+export class MarketingService implements OnModuleInit {
+  private readonly logger = new Logger(MarketingService.name);
+  private isSweepingScheduled = false;
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly jobs: JobsService,
   ) {}
+
+  onModuleInit(): void {
+    this.jobs.registerHandler('campaigns', 'dispatch_campaign', async (payload) => {
+      const campaignId = String(payload.campaignId || '');
+      if (!campaignId) return;
+      await this.dispatchCampaignBySmtp(campaignId);
+    });
+  }
+
+  @Cron(CronExpression.EVERY_MINUTE)
+  async dispatchDueScheduledCampaigns(): Promise<{ dispatched: number }> {
+    if (this.isSweepingScheduled) return { dispatched: 0 };
+    const smtpConfigured = Boolean(process.env.SMTP_HOST?.trim() && process.env.SMTP_USER?.trim());
+    if (!smtpConfigured) return { dispatched: 0 };
+
+    this.isSweepingScheduled = true;
+    try {
+      const due = await this.prisma.campaign.findMany({
+        where: { status: CampaignStatus.SCHEDULED, scheduledAt: { lte: new Date() } },
+        take: 10,
+      });
+      let dispatched = 0;
+      for (const camp of due) {
+        const claimed = await this.prisma.campaign.updateMany({
+          where: { id: camp.id, status: CampaignStatus.SCHEDULED },
+          data: { status: CampaignStatus.SENDING },
+        });
+        if (claimed.count === 0) continue;
+        await this.jobs.enqueue({
+          queueName: 'campaigns',
+          jobName: 'dispatch_campaign',
+          idempotencyKey: `campaign-send-${camp.id}`,
+          payload: { campaignId: camp.id },
+        });
+        dispatched++;
+      }
+      return { dispatched };
+    } finally {
+      this.isSweepingScheduled = false;
+    }
+  }
+
+  private async dispatchCampaignBySmtp(campaignId: string) {
+    const campaign = await this.prisma.campaign.findUnique({
+      where: { id: campaignId },
+      include: {
+        template: true,
+        recipients: {
+          where: { status: CampaignRecipientStatus.QUEUED },
+          include: { contact: { select: { fullName: true } } },
+        },
+      },
+    });
+    if (!campaign) return;
+
+    const smtpHost = process.env.SMTP_HOST?.trim();
+    const smtpUser = process.env.SMTP_USER?.trim();
+    const smtpPass = process.env.SMTP_PASS?.trim();
+    if (!smtpHost || !smtpUser) {
+      throw new Error('SMTP credentials not configured for campaign delivery');
+    }
+
+    const transporter = nodemailer.createTransport({
+      host: smtpHost,
+      port: Number(process.env.SMTP_PORT || 587),
+      secure: process.env.SMTP_SECURE === 'true',
+      auth: { user: smtpUser, pass: smtpPass || '' },
+    });
+
+    const apiBase = (process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000/api/v1').replace(
+      /\/$/,
+      '',
+    );
+    const fromEmail = process.env.SMTP_FROM_EMAIL || 'contact@innov-maroc.com';
+    const fromName = process.env.SMTP_FROM_NAME || 'INNOV MAROC';
+
+    let delivered = 0;
+    let bounced = 0;
+
+    for (const recipient of campaign.recipients) {
+      const unsubscribeUrl = `${apiBase}/marketing/unsubscribe/${recipient.unsubscribeToken}`;
+      const rawHtml =
+        campaign.template?.bodyHtml ||
+        `<p>Bonjour {{fullName}},</p><p>${escapeHtmlText(campaign.subject)}</p><p><a href="{{unsubscribeUrl}}">Se desabonner</a></p>`;
+      const rawText =
+        campaign.template?.bodyText ||
+        `Bonjour {{fullName}}, ${campaign.subject}. Desabonnement: {{unsubscribeUrl}}`;
+
+      const safeNameHtml = escapeHtmlText(recipient.contact?.fullName || 'Client');
+      const htmlOut = rawHtml
+        .replace(/\{\{\s*fullName\s*\}\}/g, safeNameHtml)
+        .replace(/\{\{\s*unsubscribeUrl\s*\}\}/g, unsubscribeUrl);
+      const textOut = rawText
+        .replace(/\{\{\s*fullName\s*\}\}/g, recipient.contact?.fullName || 'Client')
+        .replace(/\{\{\s*unsubscribeUrl\s*\}\}/g, unsubscribeUrl);
+
+      try {
+        await transporter.sendMail({
+          from: `"${fromName}" <${fromEmail}>`,
+          to: recipient.email,
+          subject: campaign.template?.subject || campaign.subject,
+          html: htmlOut,
+          text: textOut,
+          headers: { 'List-Unsubscribe': `<${unsubscribeUrl}>` },
+        });
+        await this.prisma.campaignRecipient.update({
+          where: { id: recipient.id },
+          data: { status: CampaignRecipientStatus.SENT, sentAt: new Date() },
+        });
+        delivered++;
+      } catch (err) {
+        this.logger.warn(`Failed SMTP delivery to ${recipient.email}: ${(err as Error).message}`);
+        await this.prisma.campaignRecipient.update({
+          where: { id: recipient.id },
+          data: { status: CampaignRecipientStatus.BOUNCED, bouncedAt: new Date() },
+        });
+        bounced++;
+      }
+    }
+
+    await this.prisma.campaign.update({
+      where: { id: campaign.id },
+      data: {
+        status: CampaignStatus.SENT,
+        sentAt: new Date(),
+        deliveredCount: { increment: delivered },
+        bouncedCount: { increment: bounced },
+      },
+    });
+  }
+
+  async getAnalytics() {
+    const [campaignsCount, segmentsCount, suppressionCount, recipientStats] = await Promise.all([
+      this.prisma.campaign.groupBy({ by: ['status'], _count: { _all: true } }),
+      this.prisma.marketingSegment.count(),
+      this.prisma.suppressionEntry.count(),
+      this.prisma.campaignRecipient.groupBy({ by: ['status'], _count: { _all: true } }),
+    ]);
+
+    const byStatus = recipientStats.reduce<Record<string, number>>((acc, row) => {
+      acc[row.status] = row._count._all;
+      return acc;
+    }, {});
+
+    return {
+      campaignsByStatus: campaignsCount.reduce<Record<string, number>>(
+        (acc, r) => ({ ...acc, [r.status]: r._count._all }),
+        {},
+      ),
+      segmentsCount,
+      suppressionCount,
+      recipientsByStatus: byStatus,
+    };
+  }
 
   async listSegments() {
     return this.prisma.marketingSegment.findMany({
@@ -64,20 +242,49 @@ export class MarketingService {
       ? await this.prisma.marketingSegment.findUnique({ where: { id: segmentId } })
       : null;
     const criteria = (segment?.filterCriteriaJson as Record<string, any>) || {};
-    const suppressed = await this.prisma.suppressionEntry.findMany({ select: { email: true } });
-    const suppressedSet = new Set(suppressed.map((s) => s.email.toLowerCase()));
+    const [suppressed, suppressedRecords] = await Promise.all([
+      this.prisma.suppressionEntry.findMany({ select: { email: true } }),
+      this.prisma.suppressionRecord.findMany({
+        where: { isActive: true, email: { not: null } },
+        select: { email: true },
+      }),
+    ]);
+    const suppressedSet = new Set([
+      ...suppressed.map((s) => s.email.toLowerCase()),
+      ...suppressedRecords.map((r) => String(r.email || '').toLowerCase()).filter(Boolean),
+    ]);
+
+    const memberRefs = Array.isArray(criteria.memberContactIds)
+      ? criteria.memberContactIds.map(String).filter(Boolean)
+      : [];
+    const uuidRefs = memberRefs.filter((r) =>
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(r),
+    );
+    const emailRefs = memberRefs.filter((r) => r.includes('@'));
 
     const where: Prisma.ContactWhereInput = {
       deletedAt: null,
       email: { not: null },
       unsubscribedAt: null,
-      marketingConsent: true,
+      ...(segment?.consentRequired === false ? {} : { marketingConsent: true }),
       ...(criteria.city ? { city: { equals: criteria.city, mode: 'insensitive' } } : {}),
       ...(criteria.country ? { country: { equals: criteria.country, mode: 'insensitive' } } : {}),
       ...(criteria.companyOnly ? { companyId: { not: null } } : {}),
+      ...(memberRefs.length > 0
+        ? {
+            OR: [
+              ...(uuidRefs.length > 0 ? [{ id: { in: uuidRefs } }] : []),
+              ...(emailRefs.length > 0 ? [{ email: { in: emailRefs, mode: 'insensitive' as const } }] : []),
+            ],
+          }
+        : {}),
     };
 
-    const contacts = await this.prisma.contact.findMany({ where });
+    const contacts = await this.prisma.contact.findMany({
+      where,
+      orderBy: { createdAt: 'desc' },
+      take: 2000,
+    });
     return contacts.filter((c) => c.email && !suppressedSet.has(c.email.toLowerCase()));
   }
 
@@ -191,46 +398,83 @@ export class MarketingService {
     });
     if (!recipient) throw new NotFoundException('Invalid unsubscribe token');
 
-    await this.prisma.$transaction([
-      this.prisma.campaignRecipient.update({
-        where: { id: recipient.id },
-        data: {
-          status: CampaignRecipientStatus.UNSUBSCRIBED,
-          unsubscribedAt: new Date(),
-        },
-      }),
-      this.prisma.contact.update({
+    const normalizedEmail = recipient.email.toLowerCase();
+    const emailHash = createHash('sha256').update(normalizedEmail).digest('hex');
+    const alreadyUnsubscribed = recipient.status === CampaignRecipientStatus.UNSUBSCRIBED;
+
+    await this.prisma.$transaction(async (tx) => {
+      if (!alreadyUnsubscribed) {
+        await tx.campaignRecipient.update({
+          where: { id: recipient.id },
+          data: {
+            status: CampaignRecipientStatus.UNSUBSCRIBED,
+            unsubscribedAt: new Date(),
+          },
+        });
+        await tx.campaign.update({
+          where: { id: recipient.campaignId },
+          data: { unsubscribedCount: { increment: 1 } },
+        });
+      }
+
+      await tx.contact.update({
         where: { id: recipient.contactId },
         data: {
           marketingConsent: false,
           unsubscribedAt: new Date(),
         },
-      }),
-      this.prisma.suppressionEntry.upsert({
-        where: { email: recipient.email.toLowerCase() },
-        update: { reason: 'UNSUBSCRIBED', sourceCampaignId: recipient.campaignId },
+      });
+
+      await tx.suppressionEntry.upsert({
+        where: { email: normalizedEmail },
+        update: { reason: 'UNSUBSCRIBED', sourceCampaignId: recipient.campaignId, emailHash },
         create: {
-          email: recipient.email.toLowerCase(),
+          email: normalizedEmail,
+          emailHash,
           reason: 'UNSUBSCRIBED',
           sourceCampaignId: recipient.campaignId,
         },
-      }),
-      this.prisma.campaign.update({
-        where: { id: recipient.campaignId },
-        data: { unsubscribedCount: { increment: 1 } },
-      }),
-    ]);
+      });
+
+      const existingSupRec = await tx.suppressionRecord.findFirst({
+        where: { email: { equals: normalizedEmail, mode: 'insensitive' }, isActive: true },
+      });
+      if (!existingSupRec) {
+        await tx.suppressionRecord.create({
+          data: {
+            contactId: recipient.contactId,
+            email: normalizedEmail,
+            scope: 'MARKETING_ONLY',
+            reason: 'MARKETING_UNSUBSCRIBE',
+            sourceChannel: 'ONE_CLICK_UNSUBSCRIBE',
+            transactionalExempt: true,
+            isActive: true,
+          },
+        });
+      }
+
+      await tx.customerPreference.updateMany({
+        where: {
+          identity: {
+            primaryEmail: { equals: normalizedEmail, mode: 'insensitive' },
+          },
+        },
+        data: { doNotContactMarketing: true },
+      });
+    });
 
     return { unsubscribed: true, email: recipient.email };
   }
 
   async recordBounce(email: string, campaignId?: string) {
     const normalized = email.trim().toLowerCase();
+    const emailHash = createHash('sha256').update(normalized).digest('hex');
     await this.prisma.suppressionEntry.upsert({
       where: { email: normalized },
-      update: { reason: 'HARD_BOUNCE', sourceCampaignId: campaignId || null },
+      update: { reason: 'HARD_BOUNCE', sourceCampaignId: campaignId || null, emailHash },
       create: {
         email: normalized,
+        emailHash,
         reason: 'HARD_BOUNCE',
         sourceCampaignId: campaignId || null,
       },
@@ -249,7 +493,7 @@ export class MarketingService {
   }
 
   async listSuppressionList() {
-    return this.prisma.suppressionEntry.findMany({ orderBy: { createdAt: 'desc' } });
+    return this.prisma.suppressionEntry.findMany({ orderBy: { createdAt: 'desc' }, take: 200 });
   }
 }
 
@@ -268,8 +512,8 @@ export class MarketingController {
 
   @Post('segments')
   @RequirePermissions('marketing:write')
-  createSegment(@Body() body: Record<string, any>) {
-    return this.marketingService.createSegment(body as any);
+  createSegment(@Body() body: CreateMarketingSegmentDto) {
+    return this.marketingService.createSegment(body);
   }
 
   @Get('segments/preview')
@@ -287,8 +531,8 @@ export class MarketingController {
 
   @Post('templates')
   @RequirePermissions('marketing:write')
-  createTemplate(@Body() body: Record<string, any>) {
-    return this.marketingService.createTemplate(body as any);
+  createTemplate(@Body() body: CreateMarketingTemplateDto) {
+    return this.marketingService.createTemplate(body);
   }
 
   @Get('campaigns')
@@ -300,10 +544,10 @@ export class MarketingController {
   @Post('campaigns')
   @RequirePermissions('marketing:write')
   createCampaign(
-    @Body() body: Record<string, any>,
+    @Body() body: CreateCampaignDto,
     @CurrentUser() user: AuthenticatedUser,
   ) {
-    return this.marketingService.createCampaign(body as any, user.id);
+    return this.marketingService.createCampaign(body, user.id);
   }
 
   @Post('campaigns/:id/launch')
@@ -319,10 +563,28 @@ export class MarketingController {
     return this.marketingService.listSuppressionList();
   }
 
+  @Get('analytics')
+  @RequirePermissions('marketing:read')
+  analytics() {
+    return this.marketingService.getAnalytics();
+  }
+
   @Post('bounces')
   @RequirePermissions('marketing:write')
-  recordBounce(@Body() body: { email: string; campaignId?: string }) {
+  recordBounce(@Body() body: RecordBounceDto) {
     return this.marketingService.recordBounce(body.email, body.campaignId);
+  }
+
+  @Public()
+  @Get('unsubscribe/:token')
+  @ApiOperation({ summary: 'One-click email unsubscribe link (GET landing confirmation)' })
+  async unsubscribeViaGet(@Param('token') token: string, @Res() res: Response) {
+    const result = await this.marketingService.unsubscribeByToken(token);
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.status(200).send(
+      `<!DOCTYPE html><html lang="fr"><body style="font-family:sans-serif;max-width:520px;margin:48px auto;padding:24px;border:1px solid #e2e8f0;border-radius:12px;"><h2>Desabonnement confirme</h2><p>L'adresse <strong>${escapeHtmlText(result.email)}</strong> a ete retiree des listes marketing conformement a la Loi 09-08.</p></body></html>`,
+    );
   }
 
   @Public()

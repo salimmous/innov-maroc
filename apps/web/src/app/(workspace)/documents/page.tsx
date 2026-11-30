@@ -4,6 +4,7 @@ import React, { useEffect, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiFetch, downloadAuthenticatedBlob } from '@/lib/api';
+import { useAuth } from '@/lib/auth-context';
 import {
   DataStateView,
   EnterpriseDataTable,
@@ -13,6 +14,7 @@ import {
   StatusTag,
   formatMad,
 } from '@/components/ui/primitives';
+import { ConfirmDialog } from '@/components/ui/overlays';
 
 type DocsTab = 'documents' | 'contracts';
 
@@ -20,14 +22,23 @@ export default function DocumentsAndContractsEnterprisePage() {
   const queryClient = useQueryClient();
   const router = useRouter();
   const searchParams = useSearchParams();
+  const { hasPermission } = useAuth();
+
+  const canReadContracts = hasPermission('contracts:read');
+  const canWriteContracts = hasPermission('contracts:write');
+  const canWriteDocs = hasPermission('documents:write');
+  const canReadCrm = hasPermission('crm:read');
 
   const paramTab = searchParams.get('tab') as DocsTab | null;
-  const [tab, setTab] = useState<DocsTab>(paramTab === 'contracts' ? 'contracts' : 'documents');
+  const [tab, setTab] = useState<DocsTab>(
+    paramTab === 'contracts' && canReadContracts ? 'contracts' : 'documents',
+  );
 
   useEffect(() => {
-    const next: DocsTab = paramTab === 'contracts' ? 'contracts' : 'documents';
+    const next: DocsTab =
+      paramTab === 'contracts' && canReadContracts ? 'contracts' : 'documents';
     if (next !== tab) setTab(next);
-  }, [paramTab, tab]);
+  }, [paramTab, tab, canReadContracts]);
 
   const switchTab = (next: DocsTab) => {
     setTab(next);
@@ -44,6 +55,9 @@ export default function DocumentsAndContractsEnterprisePage() {
   const [category, setCategory] = useState('TRAINING_PROGRAMME');
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [confirmDeleteDoc, setConfirmDeleteDoc] = useState<{ id: string; title: string } | null>(
+    null,
+  );
 
   const [contractForm, setContractForm] = useState({
     customerId: '',
@@ -62,12 +76,13 @@ export default function DocumentsAndContractsEnterprisePage() {
   const contractsQuery = useQuery({
     queryKey: ['contracts-list'],
     queryFn: () => apiFetch<any[]>('/documents/contracts'),
+    enabled: canReadContracts,
   });
 
   const customersQuery = useQuery({
     queryKey: ['crm-customers-contracts-select'],
     queryFn: () => apiFetch<any[]>('/crm/customers?page=1&pageSize=100'),
-    enabled: contractOpen,
+    enabled: contractOpen && canReadCrm,
   });
 
   const uploadMutation = useMutation({
@@ -128,11 +143,16 @@ export default function DocumentsAndContractsEnterprisePage() {
       setFeedback('Contrat marque comme SIGNE et ACTIF.');
       queryClient.invalidateQueries({ queryKey: ['contracts-list'] });
     },
+    onError: (err) => setFeedback((err as Error).message),
   });
 
   const deleteMutation = useMutation({
     mutationFn: (id: string) => apiFetch(`/documents/${id}`, { method: 'DELETE' }),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['documents-list'] }),
+    onSuccess: () => {
+      setFeedback('Document archive.');
+      queryClient.invalidateQueries({ queryKey: ['documents-list'] });
+    },
+    onError: (err) => setFeedback((err as Error).message),
   });
 
   const docs = docsQuery.data?.data || [];
@@ -158,20 +178,24 @@ export default function DocumentsAndContractsEnterprisePage() {
         description="Coffre-fort documentaire SHA-256, versionnage, conventions tripartites CSF/OFPPT et contrats cadres B2B."
         actions={
           <div className="flex flex-wrap gap-2">
-            <button
-              type="button"
-              onClick={() => setUploadOpen(true)}
-              className="rounded-control bg-brand px-3 py-1.5 text-xs font-semibold text-brand-ink"
-            >
-              + Televerser un Document
-            </button>
-            <button
-              type="button"
-              onClick={() => setContractOpen(true)}
-              className="rounded-control border border-control bg-surface px-3 py-1.5 text-xs font-medium text-ink hover:bg-elevated"
-            >
-              + Nouveau Contrat B2B / CSF
-            </button>
+            {canWriteDocs && (
+              <button
+                type="button"
+                onClick={() => setUploadOpen(true)}
+                className="rounded-control bg-brand px-3 py-1.5 text-xs font-semibold text-brand-ink"
+              >
+                + Televerser un Document
+              </button>
+            )}
+            {canWriteContracts && (
+              <button
+                type="button"
+                onClick={() => setContractOpen(true)}
+                className="rounded-control border border-control bg-surface px-3 py-1.5 text-xs font-medium text-ink hover:bg-elevated"
+              >
+                + Nouveau Contrat B2B / CSF
+              </button>
+            )}
           </div>
         }
       />
@@ -183,13 +207,15 @@ export default function DocumentsAndContractsEnterprisePage() {
           subtext="Coffre-fort SHA-256 actif"
           onAction={() => switchTab('documents')}
         />
-        <KpiMetricCard
-          label="Contrats & Conventions"
-          value={contracts.length}
-          subtext={`${contracts.filter((c: any) => c.status === 'ACTIVE').length} contrat(s) actif(s)`}
-          tone="ok"
-          onAction={() => switchTab('contracts')}
-        />
+        {canReadContracts && (
+          <KpiMetricCard
+            label="Contrats & Conventions"
+            value={contracts.length}
+            subtext={`${contracts.filter((c: any) => c.status === 'ACTIVE').length} contrat(s) actif(s)`}
+            tone="ok"
+            onAction={() => switchTab('contracts')}
+          />
+        )}
         <KpiMetricCard
           label="Isolation RBAC"
           value="Stricte"
@@ -218,8 +244,10 @@ export default function DocumentsAndContractsEnterprisePage() {
         {(
           [
             ['documents', `Coffre-Fort Documents (${docs.length})`],
-            ['contracts', `Contrats & Conventions CSF (${contracts.length})`],
-          ] as const
+            ...(canReadContracts
+              ? ([['contracts', `Contrats & Conventions CSF (${contracts.length})`]] as const)
+              : []),
+          ] as ReadonlyArray<readonly [DocsTab, string]>
         ).map(([id, label]) => (
           <button
             key={id}
@@ -322,19 +350,23 @@ export default function DocumentsAndContractsEnterprisePage() {
                       <button
                         type="button"
                         onClick={() =>
-                          downloadAuthenticatedBlob(`/documents/${doc.id}/download`, doc.filename)
+                          downloadAuthenticatedBlob(`/documents/${doc.id}/download`, doc.filename).catch(
+                            (err) => setFeedback((err as Error).message),
+                          )
                         }
                         className="rounded-control bg-brand px-2.5 py-1 text-xs font-semibold text-brand-ink"
                       >
                         Telecharger
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => deleteMutation.mutate(doc.id)}
-                        className="rounded-control border border-control bg-surface px-2.5 py-1 text-xs font-medium text-ink hover:bg-elevated"
-                      >
-                        Archiver
-                      </button>
+                      {canWriteDocs && (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteDoc({ id: doc.id, title: doc.title })}
+                          className="rounded-control border border-control bg-surface px-2.5 py-1 text-xs font-medium text-ink hover:bg-elevated"
+                        >
+                          Archiver
+                        </button>
+                      )}
                     </div>
                   ),
                 },
@@ -592,6 +624,21 @@ export default function DocumentsAndContractsEnterprisePage() {
           </button>
         </form>
       </ModalDialog>
+
+      <ConfirmDialog
+        open={Boolean(confirmDeleteDoc)}
+        onClose={() => setConfirmDeleteDoc(null)}
+        title="Archiver ce document ?"
+        description={`Le document "${confirmDeleteDoc?.title || ''}" sera archive et retire des listes actives (journalise dans AuditLog).`}
+        confirmLabel="Archiver definitivement"
+        destructive
+        busy={deleteMutation.isPending}
+        onConfirm={() => {
+          if (!confirmDeleteDoc) return;
+          deleteMutation.mutate(confirmDeleteDoc.id);
+          setConfirmDeleteDoc(null);
+        }}
+      />
     </div>
   );
 }

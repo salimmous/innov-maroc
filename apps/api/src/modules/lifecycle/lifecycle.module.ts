@@ -12,6 +12,7 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
+import { Throttle } from '@nestjs/throttler';
 import {
   AcquisitionProcessingStatus,
   AppointmentLifecycleStatus,
@@ -32,6 +33,19 @@ import { FollowUpService } from './followup.service';
 import { AppointmentsService } from './appointments.service';
 import { AcquisitionService } from './acquisition.service';
 import { TrainingSalesService } from './training-sales.service';
+import {
+  AddContactPointDto,
+  ConfirmAppointmentDto,
+  ConvertOpportunityToRegDto,
+  MergeIdentityDto,
+  PrendreRdvDto,
+  ProposeAppointmentSlotsDto,
+  PublicOptOutDto,
+  RecommendTrainingDto,
+  RestezInformeDto,
+  StaffOptOutDto,
+  UpdateAppointmentStatusDto,
+} from './dto/lifecycle.dto';
 
 @ApiTags('Customer Lifecycle, Identity, Forms, Appointments & Follow-Ups')
 @Controller('lifecycle')
@@ -54,36 +68,80 @@ export class LifecycleController {
   }
 
   @Public()
+  @Throttle({ default: { limit: 30, ttl: 60000 } })
+  @Get('forms/captcha')
+  @ApiOperation({ summary: 'Issue expiring single-use first-party HMAC CAPTCHA challenge' })
+  issueCaptchaChallenge() {
+    return this.acquisitionService.issueCaptchaChallenge();
+  }
+
+  @Public()
+  @Throttle({ default: { limit: 15, ttl: 60000 } })
   @Post('forms/restez-informe')
   @HttpCode(200)
   @ApiOperation({
     summary:
       'FORM A - Restez informe (#form-newsletter): multi-interest capture, server CAPTCHA, consent record, marketing segment separation',
   })
-  submitRestezInforme(@Body() body: Record<string, any>, @Ip() ip: string) {
+  submitRestezInforme(@Body() body: RestezInformeDto, @Ip() ip: string) {
     return this.acquisitionService.submitRestezInformeForm(body as any, ip);
   }
 
   @Public()
+  @Throttle({ default: { limit: 15, ttl: 60000 } })
   @Post('forms/prendre-rdv')
   @HttpCode(200)
   @ApiOperation({
     summary:
       'FORM B - Prendre Rendez-vous (#form-rdv): store-first capture, AI service analysis, AppointmentRequest creation (never auto-confirmed)',
   })
-  submitPrendreRdv(@Body() body: Record<string, any>, @Ip() ip: string) {
+  submitPrendreRdv(@Body() body: PrendreRdvDto, @Ip() ip: string) {
     return this.acquisitionService.submitPrendreRdvForm(body as any, ip);
   }
 
   @Public()
+  @Throttle({ default: { limit: 10, ttl: 60000 } })
   @Post('suppression/opt-out')
   @HttpCode(200)
   @ApiOperation({
     summary:
-      'Record marketing or commercial opt-out suppression while keeping transactional communications governed separately',
+      'Record marketing opt-out suppression while keeping transactional communications governed separately',
   })
-  publicOptOut(@Body() body: Record<string, any>) {
-    return this.identityService.recordSuppression(body as any);
+  async publicOptOut(@Body() body: PublicOptOutDto) {
+    const result = await this.identityService.recordSuppression({
+      email: body?.email,
+      phone: body?.phone,
+      scope: 'MARKETING_ONLY',
+      reason: body?.reason,
+    });
+    return {
+      marketingStopped: result.marketingStopped,
+      transactionalCommunicationsAllowed: result.transactionalCommunicationsAllowed,
+      scope: 'MARKETING_ONLY',
+    };
+  }
+
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, PermissionsGuard)
+  @RequirePermissions('crm:write')
+  @Post('suppression/staff-opt-out')
+  @ApiOperation({
+    summary:
+      'Staff-authorized Law 09-08 suppression supporting MARKETING_ONLY or COMMERCIAL_AND_MARKETING',
+  })
+  async staffOptOut(@Body() body: StaffOptOutDto) {
+    const scope =
+      body.scope === 'COMMERCIAL_AND_MARKETING'
+        ? 'COMMERCIAL_AND_MARKETING'
+        : 'MARKETING_ONLY';
+    return this.identityService.recordSuppression({
+      email: body.email,
+      phone: body.phone,
+      identityId: body.identityId,
+      scope,
+      reason: body.reason,
+      sourceChannel: 'STAFF_OVERRIDE',
+    });
   }
 
   // --- Authenticated Identity & Duplicate Resolution ---
@@ -100,8 +158,8 @@ export class LifecycleController {
   @UseGuards(JwtAuthGuard, PermissionsGuard)
   @RequirePermissions('crm:write')
   @Post('identities/:id/points')
-  addContactPoint(@Param('id') id: string, @Body() body: Record<string, any>) {
-    return this.identityService.addIdentityContactPoint(id, body as any);
+  addContactPoint(@Param('id') id: string, @Body() body: AddContactPointDto) {
+    return this.identityService.addIdentityContactPoint(id, body);
   }
 
   @ApiBearerAuth()
@@ -126,7 +184,7 @@ export class LifecycleController {
   @Post('identities/:primaryId/merge')
   mergeIdentities(
     @Param('primaryId') primaryId: string,
-    @Body() body: { secondaryIdentityId: string },
+    @Body() body: MergeIdentityDto,
     @CurrentUser() user: AuthenticatedUser,
   ) {
     return this.identityService.mergeIdentities(primaryId, body.secondaryIdentityId, user.id);
@@ -208,10 +266,10 @@ export class LifecycleController {
   @Post('appointments/requests/:id/propose')
   proposeSlots(
     @Param('id') id: string,
-    @Body() body: Record<string, any>,
+    @Body() body: ProposeAppointmentSlotsDto,
     @CurrentUser() user: AuthenticatedUser,
   ) {
-    return this.appointmentsService.proposeSlotsForRequest(id, body as any, user.id);
+    return this.appointmentsService.proposeSlotsForRequest(id, body, user.id);
   }
 
   @ApiBearerAuth()
@@ -220,10 +278,10 @@ export class LifecycleController {
   @Post('appointments/:id/confirm')
   confirmAppointment(
     @Param('id') id: string,
-    @Body() body: Record<string, any>,
+    @Body() body: ConfirmAppointmentDto,
     @CurrentUser() user: AuthenticatedUser,
   ) {
-    return this.appointmentsService.confirmAppointment(id, body as any, user.id);
+    return this.appointmentsService.confirmAppointment(id, body, user.id);
   }
 
   @ApiBearerAuth()
@@ -232,10 +290,10 @@ export class LifecycleController {
   @Patch('appointments/:id/status')
   updateAppointmentStatus(
     @Param('id') id: string,
-    @Body() body: Record<string, any>,
+    @Body() body: UpdateAppointmentStatusDto,
     @CurrentUser() user: AuthenticatedUser,
   ) {
-    return this.appointmentsService.updateAppointmentLifecycle(id, body as any, user.id);
+    return this.appointmentsService.updateAppointmentLifecycle(id, body, user.id);
   }
 
   // --- Persistent Follow-Up Automation Engine ---
@@ -308,10 +366,10 @@ export class LifecycleController {
   @RequirePermissions('crm:write')
   @Post('training-sales/recommend')
   recommendTraining(
-    @Body() body: Record<string, any>,
+    @Body() body: RecommendTrainingDto,
     @CurrentUser() user: AuthenticatedUser,
   ) {
-    return this.trainingSalesService.recommendAndPrepareProposal(body as any, user.id);
+    return this.trainingSalesService.recommendAndPrepareProposal(body, user.id);
   }
 
   @ApiBearerAuth()
@@ -320,10 +378,10 @@ export class LifecycleController {
   @Post('opportunities/:id/convert-to-registrations')
   convertOpportunityToRegistrations(
     @Param('id') id: string,
-    @Body() body: Record<string, any>,
+    @Body() body: ConvertOpportunityToRegDto,
     @CurrentUser() user: AuthenticatedUser,
   ) {
-    return this.trainingSalesService.convertOpportunityToRegistrations(id, body as any, user.id);
+    return this.trainingSalesService.convertOpportunityToRegistrations(id, body, user.id);
   }
 }
 

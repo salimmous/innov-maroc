@@ -16,13 +16,26 @@ export class CryptoService {
   private readonly masterKey: Buffer;
 
   constructor(private readonly config: ConfigService) {
-    const rawKey =
-      this.config.get<string>('ENCRYPTION_MASTER_KEY') ||
-      'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90';
+    const devFallback = 'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90';
+    const rawKey = this.config.get<string>('ENCRYPTION_MASTER_KEY')?.trim();
+    if (process.env.NODE_ENV === 'production') {
+      if (
+        !rawKey ||
+        rawKey === devFallback ||
+        rawKey === '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' ||
+        rawKey.includes('replace-') ||
+        rawKey.length < 32
+      ) {
+        throw new Error(
+          'ENCRYPTION_MASTER_KEY must be configured with a secure 64-char hex secret in production',
+        );
+      }
+    }
+    const effectiveKey = rawKey || devFallback;
     this.masterKey =
-      rawKey.length === 64 && /^[0-9a-fA-F]+$/.test(rawKey)
-        ? Buffer.from(rawKey, 'hex')
-        : createHash('sha256').update(rawKey).digest();
+      effectiveKey.length === 64 && /^[0-9a-fA-F]+$/.test(effectiveKey)
+        ? Buffer.from(effectiveKey, 'hex')
+        : createHash('sha256').update(effectiveKey).digest();
   }
 
   encrypt(plaintext: string): string {
@@ -115,16 +128,27 @@ export class CryptoService {
     return String(binary % 1_000_000).padStart(6, '0');
   }
 
-  verifyTotpCode(secretBase32: string, code: string, windowSteps = 1, nowMs = Date.now()): boolean {
+  verifyTotpCodeWithStep(
+    secretBase32: string,
+    code: string,
+    windowSteps = 1,
+    nowMs = Date.now(),
+  ): { valid: boolean; step: number | null } {
     const normalized = code.trim();
-    if (!/^\d{6}$/.test(normalized)) return false;
+    if (!/^\d{6}$/.test(normalized)) return { valid: false, step: null };
+    const baseStep = Math.floor(nowMs / 1000 / 30);
     for (let offset = -windowSteps; offset <= windowSteps; offset++) {
-      const candidate = this.generateTotpCode(secretBase32, nowMs + offset * 30_000);
+      const stepTimeMs = (baseStep + offset) * 30_000;
+      const candidate = this.generateTotpCode(secretBase32, stepTimeMs);
       if (this.safeCompare(candidate, normalized)) {
-        return true;
+        return { valid: true, step: baseStep + offset };
       }
     }
-    return false;
+    return { valid: false, step: null };
+  }
+
+  verifyTotpCode(secretBase32: string, code: string, windowSteps = 1, nowMs = Date.now()): boolean {
+    return this.verifyTotpCodeWithStep(secretBase32, code, windowSteps, nowMs).valid;
   }
 
   buildOtpAuthUri(email: string, secretBase32: string, issuer = 'INNOV MAROC OS'): string {
