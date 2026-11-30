@@ -205,6 +205,7 @@ export default function TrainingOperationsPage() {
       queryClient.invalidateQueries({ queryKey: ['training-sessions'] });
       queryClient.invalidateQueries({ queryKey: ['training-registrations'] });
     },
+    onError: (err) => setFeedback((err as Error).message),
   });
 
   const recordAttendanceMutation = useMutation({
@@ -222,6 +223,7 @@ export default function TrainingOperationsPage() {
       queryClient.invalidateQueries({ queryKey: ['training-attendance-list'] });
       queryClient.invalidateQueries({ queryKey: ['training-registrations'] });
     },
+    onError: (err) => setFeedback((err as Error).message),
   });
 
   const issueCertMutation = useMutation({
@@ -236,6 +238,7 @@ export default function TrainingOperationsPage() {
       queryClient.invalidateQueries({ queryKey: ['training-registrations'] });
       queryClient.invalidateQueries({ queryKey: ['training-certificates-list'] });
     },
+    onError: (err) => setFeedback((err as Error).message),
   });
 
   const createTrainerMutation = useMutation({
@@ -252,6 +255,7 @@ export default function TrainingOperationsPage() {
       setFeedback('Formateur / Consultant enregistre.');
       queryClient.invalidateQueries({ queryKey: ['training-trainers'] });
     },
+    onError: (err) => setFeedback((err as Error).message),
   });
 
   const poles = taxonomyQuery.data?.data || [];

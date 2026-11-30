@@ -7,6 +7,7 @@ import {
   clearSessionTokens,
   getStoredAccessToken,
   getStoredRefreshToken,
+  refreshSessionOnce,
   storeSessionTokens,
 } from './api';
 
@@ -52,7 +53,13 @@ export function AppProviders({ children }: { children: React.ReactNode }) {
   const [loading, setLoading] = useState(true);
 
   const refreshProfile = async () => {
-    const token = getStoredAccessToken();
+    let token = getStoredAccessToken();
+    if (!token && getStoredRefreshToken()) {
+      const refreshed = await refreshSessionOnce();
+      if (refreshed) {
+        token = getStoredAccessToken();
+      }
+    }
     if (!token) {
       setUser(null);
       setLoading(false);
@@ -61,9 +68,12 @@ export function AppProviders({ children }: { children: React.ReactNode }) {
     try {
       const res = await apiFetch<UserSession>('/auth/me');
       setUser(res.data);
-    } catch {
-      clearSessionTokens();
-      setUser(null);
+    } catch (err) {
+      const status = (err as { status?: number })?.status;
+      if (status === 401 || status === 403 || !getStoredAccessToken()) {
+        clearSessionTokens();
+        setUser(null);
+      }
     } finally {
       setLoading(false);
     }

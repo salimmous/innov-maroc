@@ -93,9 +93,9 @@ export function ModalDialog({
     >
       <div className="border-b border-edge px-5 py-4 flex items-start justify-between gap-4 bg-surface">
         <div className="min-w-0 space-y-0.5">
-          <h1 id={titleId} className="text-[16px] font-semibold text-ink m-0 leading-snug">
+          <h2 id={titleId} className="text-[16px] font-semibold text-ink m-0 leading-snug">
             {title}
-          </h1>
+          </h2>
           {subtitle && <p className="text-xs text-muted m-0">{subtitle}</p>}
         </div>
         <button
@@ -164,9 +164,9 @@ export function SideDrawer({
     >
       <div className="border-b border-edge px-5 py-4 flex items-start justify-between gap-4 bg-surface shrink-0">
         <div className="min-w-0 space-y-0.5">
-          <h1 id={titleId} className="text-[16px] font-semibold text-ink m-0 leading-snug">
+          <h2 id={titleId} className="text-[16px] font-semibold text-ink m-0 leading-snug">
             {title}
-          </h1>
+          </h2>
           {subtitle && <p className="text-xs text-muted m-0">{subtitle}</p>}
         </div>
         <button

@@ -66,6 +66,7 @@ export default function TasksCalendarEnterprisePage() {
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
   const [createOpen, setCreateOpen] = useState(false);
+  const [taskFeedback, setTaskFeedback] = useState<string | null>(null);
   const [form, setForm] = useState({
     title: '',
     taskType: 'FOLLOW_UP',
@@ -98,6 +99,7 @@ export default function TasksCalendarEnterprisePage() {
       }),
     onSuccess: () => {
       setCreateOpen(false);
+      setTaskFeedback(null);
       setForm({
         title: '',
         taskType: 'FOLLOW_UP',
@@ -109,6 +111,7 @@ export default function TasksCalendarEnterprisePage() {
       queryClient.invalidateQueries({ queryKey: ['tasks-list'] });
       queryClient.invalidateQueries({ queryKey: ['tasks-calendar'] });
     },
+    onError: (err) => setTaskFeedback((err as Error).message),
   });
 
   const statusMutation = useMutation({
@@ -118,9 +121,11 @@ export default function TasksCalendarEnterprisePage() {
         body: JSON.stringify({ status }),
       }),
     onSuccess: () => {
+      setTaskFeedback(null);
       queryClient.invalidateQueries({ queryKey: ['tasks-list'] });
       queryClient.invalidateQueries({ queryKey: ['tasks-calendar'] });
     },
+    onError: (err) => setTaskFeedback((err as Error).message),
   });
 
   const allTasks: any[] = tasksQuery.data?.data || [];
@@ -208,6 +213,22 @@ export default function TasksCalendarEnterprisePage() {
           tone="success"
         />
       </div>
+
+      {taskFeedback && (
+        <div
+          role="alert"
+          className="rounded-panel border border-rose-300 bg-rose-50 px-4 py-2.5 text-xs text-rose-900 flex justify-between items-center"
+        >
+          <span>{taskFeedback}</span>
+          <button
+            type="button"
+            onClick={() => setTaskFeedback(null)}
+            className="underline min-h-0 py-0.5"
+          >
+            Fermer
+          </button>
+        </div>
+      )}
 
       {/* View Switcher & Scope Controls */}
       <div className="flex flex-wrap items-center justify-between gap-3">

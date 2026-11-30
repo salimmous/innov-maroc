@@ -4,6 +4,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiFetch, downloadAuthenticatedBlob } from '@/lib/api';
+import { useAuth } from '@/lib/auth-context';
 import {
   ConfirmDialog,
   DataStateView,
@@ -152,6 +153,11 @@ export default function SalesFinanceWorkspacePage() {
   const queryClient = useQueryClient();
   const router = useRouter();
   const searchParams = useSearchParams();
+  const { hasPermission } = useAuth();
+  const canReadCrm = hasPermission('crm:read');
+  const canReadTeam = hasPermission('team:read');
+  const canReadTraining = hasPermission('training:read');
+  const canApproveFinance = hasPermission('finance:approve');
 
   const paramTab = searchParams.get('tab') as WorkspaceTab | null;
   const paramStatus = searchParams.get('status') || '';
@@ -365,21 +371,25 @@ export default function SalesFinanceWorkspacePage() {
   const customersQuery = useQuery({
     queryKey: ['crm-customers-finance-select'],
     queryFn: () => apiFetch<any>('/crm/customers'),
+    enabled: canReadCrm,
   });
 
   const employeesQuery = useQuery({
     queryKey: ['team-employees-finance-select'],
     queryFn: () => apiFetch<any>('/team/employees'),
+    enabled: canReadTeam,
   });
 
   const programmesQuery = useQuery({
     queryKey: ['training-programmes-finance-select'],
     queryFn: () => apiFetch<any>('/training/programmes?page=1&pageSize=100'),
+    enabled: canReadTraining,
   });
 
   const sessionsQuery = useQuery({
     queryKey: ['training-sessions-finance-select'],
     queryFn: () => apiFetch<any>('/training/sessions?page=1&pageSize=50'),
+    enabled: canReadTraining,
   });
 
   const refreshFinanceWorkspace = () => {
@@ -1815,6 +1825,39 @@ export default function SalesFinanceWorkspacePage() {
                           Rapprocher
                         </button>
                       )}
+
+                      {canApproveFinance &&
+                        p.verificationStatus === 'VERIFIED' &&
+                        Number(p.amountMad || 0) > Number(p.refundedAmountMad || 0) && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              openConfirm({
+                                title: `Rembourser le paiement ${p.reference}`,
+                                description: `Montant maximal remboursable: ${formatMad(Number(p.amountMad || 0) - Number(p.refundedAmountMad || 0))}. Ce remboursement sera audite et reajuste le solde facture.`,
+                                confirmLabel: 'Confirmer Remboursement',
+                                inputLabel: 'Motif du remboursement',
+                                inputPlaceholder: 'Ex: Annulation session / Trop-percu',
+                                inputRequired: true,
+                                onExecute: async (reason) => {
+                                  const res = await apiFetch(
+                                    `/finance/payments/${p.id}/refund`,
+                                    {
+                                      method: 'POST',
+                                      body: JSON.stringify({ reason }),
+                                    },
+                                  );
+                                  notifyOk(
+                                    `Remboursement enregistre (${formatMad(res.data?.refundedAmountMad ?? p.amountMad)}).`,
+                                  );
+                                },
+                              })
+                            }
+                            className="rounded-control border border-edge px-2 py-1 text-xs text-rose-700 hover:bg-canvas"
+                          >
+                            Rembourser
+                          </button>
+                        )}
                     </div>
                   </td>
                 </tr>

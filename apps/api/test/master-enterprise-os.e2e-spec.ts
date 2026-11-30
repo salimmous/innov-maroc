@@ -484,7 +484,7 @@ describe('INNOV MAROC OS - Master Enterprise Operating System (Domains A-U & Sec
       .field('title', 'Programme Formation Partage Client')
       .field('category', 'CUSTOMER_DOC')
       .field('customerId', customerAId)
-      .attach('file', Buffer.from('Shared syllabus PDF'), 'syllabus.pdf')
+      .attach('file', Buffer.from('%PDF-1.4\nShared syllabus PDF'), 'syllabus.pdf')
       .expect(201);
 
     // Issue Customer Portal token for Customer A

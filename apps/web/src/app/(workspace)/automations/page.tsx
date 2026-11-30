@@ -37,14 +37,16 @@ const ALL_TRIGGERS = [
   'INCOMING_WHATSAPP',
   'NEW_FACEBOOK_LEAD',
   'APPOINTMENT_REQUEST',
+  'APPOINTMENT_CONFIRMED',
   'CUSTOMER_REPLY',
   'QUOTATION_SENT',
   'PAYMENT_RECEIVED',
   'INVOICE_OVERDUE',
-  'REGISTRATION_CONFIRMED',
   'TRAINING_APPROACHING',
+  'REGISTRATION_CONFIRMED',
   'TRAINING_COMPLETED',
   'CUSTOMER_INACTIVE',
+  'SUPPORT_TICKET_CREATED',
   'CONTRACT_EXPIRING',
 ];
 
@@ -71,9 +73,11 @@ const APPROVAL_ROLES = [
   { code: '', label: 'Tout administrateur automations' },
   { code: 'SUPER_ADMIN', label: 'SUPER_ADMIN' },
   { code: 'COMPANY_OWNER', label: 'COMPANY_OWNER (Direction)' },
+  { code: 'ADMINISTRATOR', label: 'ADMINISTRATOR' },
   { code: 'MANAGER', label: 'MANAGER' },
-  { code: 'FINANCE_ADMIN', label: 'FINANCE_ADMIN' },
-  { code: 'OPS_MANAGER', label: 'OPS_MANAGER' },
+  { code: 'FINANCE', label: 'FINANCE' },
+  { code: 'COMMERCIAL', label: 'COMMERCIAL' },
+  { code: 'TRAINING_MANAGER', label: 'TRAINING_MANAGER' },
 ];
 
 type ConditionDraft = { field: string; operator: string; value: string };
@@ -263,6 +267,7 @@ export default function AutomationsBuilderPage() {
         body: JSON.stringify({ isActive }),
       }),
     onSuccess: refreshAutomations,
+    onError: (err) => setFeedback((err as Error).message),
   });
 
   const dryRunMutation = useMutation({
@@ -278,6 +283,7 @@ export default function AutomationsBuilderPage() {
         }),
       }),
     onSuccess: (res: any) => setDryRunResult(res.data),
+    onError: (err) => setFeedback((err as Error).message),
   });
 
   const approveExecMutation = useMutation({
@@ -285,6 +291,21 @@ export default function AutomationsBuilderPage() {
       apiFetch(`/automations/executions/${id}/approve`, { method: 'POST' }),
     onSuccess: () => {
       setFeedback('Execution approuvee et poursuivie.');
+      refreshAutomations();
+    },
+    onError: (err) => setFeedback((err as Error).message),
+  });
+
+  const rejectExecMutation = useMutation({
+    mutationFn: ({ id, reason }: { id: string; reason?: string }) =>
+      apiFetch(`/automations/executions/${id}/reject`, {
+        method: 'POST',
+        body: JSON.stringify({
+          reason: reason || 'Rejete depuis console Automations',
+        }),
+      }),
+    onSuccess: () => {
+      setFeedback('Execution rejetee et verrouillee.');
       refreshAutomations();
     },
     onError: (err) => setFeedback((err as Error).message),
@@ -714,14 +735,24 @@ export default function AutomationsBuilderPage() {
                       Logs
                     </button>
                     {ex.status === 'WAITING_APPROVAL' && (
-                      <button
-                        type="button"
-                        onClick={() => approveExecMutation.mutate(ex.id)}
-                        className="inline-flex items-center gap-1 rounded-control bg-brand px-2.5 py-1 text-xs font-semibold text-white"
-                      >
-                        <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
-                        Approuver
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => approveExecMutation.mutate(ex.id)}
+                          className="inline-flex items-center gap-1 rounded-control bg-brand px-2.5 py-1 text-xs font-semibold text-white"
+                        >
+                          <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
+                          Approuver
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => rejectExecMutation.mutate({ id: ex.id })}
+                          className="inline-flex items-center gap-1 rounded-control border border-control bg-surface px-2 py-1 text-xs font-medium text-status-err hover:bg-canvas"
+                        >
+                          <XCircle className="h-3 w-3" aria-hidden="true" />
+                          Rejeter
+                        </button>
+                      </>
                     )}
                     {ex.status === 'PENDING' && (
                       <button
@@ -1131,9 +1162,15 @@ export default function AutomationsBuilderPage() {
                     value={br.actions[0]?.type || 'NOTIFY_MANAGER'}
                     onChange={(e) => {
                       const next = [...wfForm.branches];
+                      const existingActions = next[bIdx].actions || [];
                       next[bIdx] = {
                         ...next[bIdx],
-                        actions: [{ ...(next[bIdx].actions[0] || {}), type: e.target.value }],
+                        actions:
+                          existingActions.length > 0
+                            ? existingActions.map((act, idx) =>
+                                idx === 0 ? { ...act, type: e.target.value } : act,
+                              )
+                            : [{ type: e.target.value }],
                       };
                       setWfForm({ ...wfForm, branches: next });
                     }}
@@ -1168,7 +1205,9 @@ export default function AutomationsBuilderPage() {
                         const next = [...wfForm.branches];
                         next[bIdx] = {
                           ...next[bIdx],
-                          conditions: [{ ...br.conditions[0], field: e.target.value }],
+                          conditions: next[bIdx].conditions.map((cond, idx) =>
+                            idx === 0 ? { ...cond, field: e.target.value } : cond,
+                          ),
                         };
                         setWfForm({ ...wfForm, branches: next });
                       }}
@@ -1182,7 +1221,9 @@ export default function AutomationsBuilderPage() {
                         const next = [...wfForm.branches];
                         next[bIdx] = {
                           ...next[bIdx],
-                          conditions: [{ ...br.conditions[0], operator: e.target.value }],
+                          conditions: next[bIdx].conditions.map((cond, idx) =>
+                            idx === 0 ? { ...cond, operator: e.target.value } : cond,
+                          ),
                         };
                         setWfForm({ ...wfForm, branches: next });
                       }}
@@ -1202,7 +1243,9 @@ export default function AutomationsBuilderPage() {
                         const next = [...wfForm.branches];
                         next[bIdx] = {
                           ...next[bIdx],
-                          conditions: [{ ...br.conditions[0], value: e.target.value }],
+                          conditions: next[bIdx].conditions.map((cond, idx) =>
+                            idx === 0 ? { ...cond, value: e.target.value } : cond,
+                          ),
                         };
                         setWfForm({ ...wfForm, branches: next });
                       }}

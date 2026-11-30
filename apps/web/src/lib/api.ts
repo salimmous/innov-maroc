@@ -51,7 +51,7 @@ export interface ApiResponse<T = any> {
 
 let activeRefreshPromise: Promise<boolean> | null = null;
 
-async function refreshSessionOnce(): Promise<boolean> {
+export async function refreshSessionOnce(): Promise<boolean> {
   if (activeRefreshPromise) return activeRefreshPromise;
   const refreshToken = getStoredRefreshToken();
   if (!refreshToken) return false;
@@ -73,7 +73,9 @@ async function refreshSessionOnce(): Promise<boolean> {
           return true;
         }
       }
-      clearSessionTokens();
+      if (refreshRes.status === 401 || refreshRes.status === 403) {
+        clearSessionTokens();
+      }
       return false;
     } catch {
       return false;
@@ -114,7 +116,11 @@ export async function apiFetch<T = any>(
 
   const json = (await res.json().catch(() => null)) as ApiResponse<T> | null;
   if (!res.ok || !json?.success) {
-    throw new Error(json?.error?.message || `HTTP ${res.status} request failed`);
+    const err = new Error(json?.error?.message || `HTTP ${res.status} request failed`) as Error & {
+      status?: number;
+    };
+    err.status = res.status;
+    throw err;
   }
   return json;
 }
@@ -135,7 +141,11 @@ export async function downloadAuthenticatedBlob(
     }
   }
   if (!res.ok) {
-    throw new Error(`Export failed with HTTP ${res.status}`);
+    const err = new Error(`Export failed with HTTP ${res.status}`) as Error & {
+      status?: number;
+    };
+    err.status = res.status;
+    throw err;
   }
   const blob = await res.blob();
   const url = URL.createObjectURL(blob);

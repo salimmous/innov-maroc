@@ -301,9 +301,15 @@ export default function AutonomousLifecycleHubPage() {
 
   const optOutMutation = useMutation({
     mutationFn: () =>
-      apiFetch('/lifecycle/suppression/opt-out', {
+      apiFetch('/lifecycle/suppression/staff-opt-out', {
         method: 'POST',
-        body: JSON.stringify(optOutForm),
+        body: JSON.stringify({
+          email: optOutForm.email,
+          scope: optOutForm.scope,
+          reason:
+            (optOutForm as { reason?: string }).reason?.trim() ||
+            'Suppression Loi 09-08 appliquee par equipe CRM',
+        }),
       }),
     onSuccess: () => {
       setOptOutOpen(false);
@@ -311,6 +317,9 @@ export default function AutonomousLifecycleHubPage() {
         'Suppression enregistree (campagnes futures exclues ; communications transactionnelles gouvernees separement).',
       );
       queryClient.invalidateQueries({ queryKey: ['lifecycle-identities'] });
+    },
+    onError: (err: Error) => {
+      setStatusFeedback(`Erreur suppression : ${err.message}`);
     },
   });
 

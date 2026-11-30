@@ -161,6 +161,7 @@ export default function CommunicationsWorkspacePage() {
       );
       queryClient.invalidateQueries({ queryKey: ['unified-inbox'] });
     },
+    onError: (err: Error) => setFeedback(`Erreur ingestion email: ${err.message}`),
   });
 
   const approveDraftMutation = useMutation({
@@ -173,6 +174,7 @@ export default function CommunicationsWorkspacePage() {
       setFeedback(res.data.dispatchNote || 'Brouillon approuve et enregistre.');
       queryClient.invalidateQueries({ queryKey: ['unified-inbox'] });
     },
+    onError: (err: Error) => setFeedback(`Erreur approbation brouillon: ${err.message}`),
   });
 
   const ingestWaMutation = useMutation({
@@ -191,6 +193,7 @@ export default function CommunicationsWorkspacePage() {
       );
       queryClient.invalidateQueries({ queryKey: ['unified-inbox'] });
     },
+    onError: (err: Error) => setFeedback(`Erreur ingestion WhatsApp: ${err.message}`),
   });
 
   const updateWaStateMutation = useMutation({
@@ -214,6 +217,23 @@ export default function CommunicationsWorkspacePage() {
     onError: (err: Error) => setFeedback(`Erreur WhatsApp: ${err.message}`),
   });
 
+  const toggleTakeoverMutation = useMutation({
+    mutationFn: ({ id, active }: { id: string; active: boolean }) =>
+      apiFetch(`/communications/whatsapp/conversations/${id}/takeover`, {
+        method: 'POST',
+        body: JSON.stringify({ active }),
+      }),
+    onSuccess: (_res, vars) => {
+      setFeedback(
+        vars.active
+          ? 'Reprise humaine activee (automatisation IA suspendue).'
+          : 'Assistance IA reactivee sur cette conversation.',
+      );
+      queryClient.invalidateQueries({ queryKey: ['unified-inbox'] });
+    },
+    onError: (err: Error) => setFeedback(`Erreur reprise humaine: ${err.message}`),
+  });
+
   const sendReplyMutation = useMutation({
     mutationFn: async ({
       conversation,
@@ -229,7 +249,9 @@ export default function CommunicationsWorkspacePage() {
         });
       }
       const raw = conversation.raw || {};
-      const lastInbound = (raw.messages || []).find((m: any) => m.direction === 'INBOUND') || (raw.messages || [])[0];
+      const lastInbound =
+        (raw.messages || []).find((m: any) => m.direction === 'INBOUND') ||
+        (raw.messages || [])[0];
       const toEmail = raw.contact?.email || lastInbound?.fromEmail;
       if (!toEmail) {
         throw new Error('Adresse email destinataire introuvable sur ce fil Outlook.');
@@ -237,7 +259,7 @@ export default function CommunicationsWorkspacePage() {
       return apiFetch('/communications/outlook/compose', {
         method: 'POST',
         body: JSON.stringify({
-          emailAccountId: raw.emailAccountId,
+          mailboxId: raw.emailAccountId || undefined,
           threadId: conversation.id,
           toEmail,
           subject: `Re: ${conversation.subject || 'INNOV MAROC'}`,
@@ -248,7 +270,9 @@ export default function CommunicationsWorkspacePage() {
     onSuccess: (res: any) => {
       setReplyText('');
       setFeedback(
-        res?.data?.dispatchNote || 'Reponse enregistree et transmise au canal selectionne.',
+        res?.data?.statusNote ||
+          res?.data?.dispatchNote ||
+          'Reponse enregistree et transmise au canal selectionne.',
       );
       queryClient.invalidateQueries({ queryKey: ['unified-inbox'] });
     },
@@ -281,6 +305,7 @@ export default function CommunicationsWorkspacePage() {
       setFeedback('Appel / reunion consigne dans l historique CRM.');
       queryClient.invalidateQueries({ queryKey: ['crm-calls-log'] });
     },
+    onError: (err: Error) => setFeedback(`Erreur journal appel: ${err.message}`),
   });
 
   const inbox = inboxQuery.data?.data;
@@ -290,7 +315,7 @@ export default function CommunicationsWorkspacePage() {
 
   const conversations: UnifiedConversation[] = useMemo(() => {
     const mailItems: UnifiedConversation[] = outlookThreads.map((t: any) => {
-      const lastMsg = (t.messages || [])[t.messages.length - 1];
+      const lastMsg = (t.messages || [])[0];
       return {
         key: `outlook:${t.id}`,
         id: t.id,
@@ -303,7 +328,7 @@ export default function CommunicationsWorkspacePage() {
         timestamp: lastMsg?.receivedAt || t.updatedAt || t.createdAt,
         unread: !t.isAnswered,
         waiting: !t.isAnswered,
-        archived: t.folder === 'ARCHIVED',
+        archived: t.folder === 'ARCHIVE',
         assignedUserId: t.assignedEmployeeId || t.assignedToId || t.lead?.ownerId,
         assigneeName: t.assignedTo
           ? `${t.assignedTo.firstName} ${t.assignedTo.lastName}`
@@ -314,7 +339,7 @@ export default function CommunicationsWorkspacePage() {
     });
 
     const waItems: UnifiedConversation[] = waConversations.map((w: any) => {
-      const lastMsg = (w.messages || [])[w.messages.length - 1];
+      const lastMsg = (w.messages || [])[0];
       return {
         key: `whatsapp:${w.id}`,
         id: w.id,
@@ -326,7 +351,7 @@ export default function CommunicationsWorkspacePage() {
         timestamp: lastMsg?.sentAt || w.updatedAt || w.createdAt,
         unread: w.state === 'NEW',
         waiting: w.state === 'NEW' || w.state === 'WAITING_FOR_EMPLOYEE',
-        archived: w.state === 'CLOSED' || w.state === 'ARCHIVED',
+        archived: w.state === 'CLOSED' || w.state === 'ARCHIVE' || w.state === 'ARCHIVED',
         assignedUserId: w.assignedToId,
         assigneeName: w.assignedTo
           ? `${w.assignedTo.firstName} ${w.assignedTo.lastName}`
@@ -730,24 +755,45 @@ export default function CommunicationsWorkspacePage() {
                         </Link>
                       )}
                       {activeConversation.channel === 'WHATSAPP' && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            updateWaStateMutation.mutate({
-                              id: activeConversation.id,
-                              state:
-                                activeConversation.raw.state === 'RESOLVED'
-                                  ? 'WAITING_FOR_EMPLOYEE'
-                                  : 'RESOLVED',
-                              humanTakeover: true,
-                            })
-                          }
-                          className="rounded-control border border-control bg-surface hover:bg-canvas px-2.5 py-1.5 text-xs font-medium text-ink"
-                        >
-                          {activeConversation.raw.state === 'RESOLVED'
-                            ? 'Rouvrir'
-                            : 'Marquer resolu'}
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            disabled={toggleTakeoverMutation.isPending}
+                            onClick={() =>
+                              toggleTakeoverMutation.mutate({
+                                id: activeConversation.id,
+                                active: !activeConversation.raw.humanTakeover,
+                              })
+                            }
+                            className={`rounded-control border px-2.5 py-1.5 text-xs font-medium ${
+                              activeConversation.raw.humanTakeover
+                                ? 'border-amber-400 bg-amber-50 text-amber-900'
+                                : 'border-control bg-surface hover:bg-canvas text-ink'
+                            }`}
+                          >
+                            {activeConversation.raw.humanTakeover
+                              ? 'Reprise humaine active'
+                              : 'Prendre le relais humain'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              updateWaStateMutation.mutate({
+                                id: activeConversation.id,
+                                state:
+                                  activeConversation.raw.state === 'RESOLVED'
+                                    ? 'WAITING_FOR_EMPLOYEE'
+                                    : 'RESOLVED',
+                                humanTakeover: true,
+                              })
+                            }
+                            className="rounded-control border border-control bg-surface hover:bg-canvas px-2.5 py-1.5 text-xs font-medium text-ink"
+                          >
+                            {activeConversation.raw.state === 'RESOLVED'
+                              ? 'Rouvrir'
+                              : 'Marquer resolu'}
+                          </button>
+                        </>
                       )}
                     </div>
                   </div>
@@ -755,7 +801,7 @@ export default function CommunicationsWorkspacePage() {
                   {/* Message Stream (Email Layout vs WhatsApp Bubble Layout) */}
                   <div className="flex-1 overflow-y-auto p-4 space-y-3 max-h-[430px]">
                     {activeConversation.channel === 'OUTLOOK' ? (
-                      (activeConversation.raw.messages || []).map((msg: any) => {
+                      [...(activeConversation.raw.messages || [])].reverse().map((msg: any) => {
                         const isDraft = msg.isDraft || msg.direction === 'DRAFT';
                         const draftValue =
                           editedDrafts[msg.id] !== undefined
@@ -834,7 +880,7 @@ export default function CommunicationsWorkspacePage() {
                     ) : (
                       /* WhatsApp Distinct Conversational Bubble Layout */
                       <div className="space-y-2.5">
-                        {(activeConversation.raw.messages || []).map((msg: any) => {
+                        {[...(activeConversation.raw.messages || [])].reverse().map((msg: any) => {
                           const outbound = msg.direction === 'OUTBOUND';
                           return (
                             <div
@@ -852,7 +898,7 @@ export default function CommunicationsWorkspacePage() {
                                   {msg.content}
                                 </p>
                                 <div className="flex items-center justify-end gap-2 text-[10.5px] text-subtle tabular-nums">
-                                  {msg.isAiDraft && (
+                                  {(msg.aiGenerated || msg.isAiDraft) && (
                                     <span className="text-brand font-medium">Suggestion IA</span>
                                   )}
                                   <span>

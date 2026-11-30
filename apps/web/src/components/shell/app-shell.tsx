@@ -5,8 +5,9 @@ import Link from 'next/link';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Bot, Send, X } from 'lucide-react';
+import { io, Socket } from 'socket.io-client';
 import { useAuth } from '@/lib/auth-context';
-import { apiFetch } from '@/lib/api';
+import { API_BASE_URL, apiFetch, getStoredAccessToken } from '@/lib/api';
 import { BreadcrumbItem } from '@/components/ui/breadcrumbs';
 import { EnterpriseIcon, SideDrawer, StatusBadge } from '@/components/ui/primitives';
 import { AppHeader } from './app-header';
@@ -167,6 +168,31 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     };
   }, []);
 
+  useEffect(() => {
+    if (!user) return;
+    const token = getStoredAccessToken();
+    if (!token) return;
+    const wsBase = API_BASE_URL.replace(/\/api\/v1\/?$/, '');
+    let socket: Socket | null = null;
+    try {
+      socket = io(`${wsBase}/events`, {
+        auth: { token },
+        transports: ['websocket', 'polling'],
+        reconnectionAttempts: 3,
+      });
+      socket.onAny(() => {
+        queryClient.invalidateQueries({ queryKey: ['notifications'] });
+        queryClient.invalidateQueries({ queryKey: ['dashboard'] });
+        queryClient.invalidateQueries({ queryKey: ['approvals'] });
+      });
+    } catch {
+      // Realtime optional fallback to polling
+    }
+    return () => {
+      socket?.disconnect();
+    };
+  }, [user, queryClient]);
+
   const notificationsQuery = useQuery({
     queryKey: ['notifications'],
     queryFn: () => apiFetch<any[]>('/team/notifications'),
@@ -186,7 +212,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           task: text,
           payload: {
             source: 'executive_drawer',
-            agentKey: 'reporting-agent',
             taskType: 'EXECUTIVE_QUERY',
             inputText: text,
           },
@@ -619,20 +644,33 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             <div className="rounded-panel border border-edge bg-surface p-4 space-y-2">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs font-semibold text-ink">
-                  Reponse IA ({aiResult.agentKey || 'orchestrator'})
+                  Reponse IA ({aiResult.routedToAgent || aiResult.execution?.agent?.slug || aiResult.agentKey || 'orchestrator'})
                 </span>
                 <StatusBadge
-                  tone={aiResult.status === 'COMPLETED' ? 'success' : 'warning'}
-                  label={aiResult.status || 'TRACE'}
+                  tone={
+                    (aiResult.execution?.status || aiResult.status) === 'COMPLETED'
+                      ? 'success'
+                      : 'warning'
+                  }
+                  label={aiResult.execution?.status || aiResult.status || 'TRACE'}
                 />
               </div>
               <pre className="whitespace-pre-wrap font-sans text-xs text-ink leading-relaxed m-0">
-                {typeof aiResult.output === 'string'
-                  ? aiResult.output
-                  : aiResult.summary ||
-                    aiResult.output?.summary ||
-                    aiResult.output?.recommendation ||
-                    JSON.stringify(aiResult.output || aiResult, null, 2)}
+                {(() => {
+                  const exec = aiResult.execution || aiResult;
+                  const out = exec.outputJson ?? exec.output ?? exec.verifiedResult;
+                  if (typeof out === 'string') return out;
+                  if (out && typeof out === 'object') {
+                    return (
+                      out.summary ||
+                      out.recommendation ||
+                      out.draftResponse ||
+                      out.message ||
+                      JSON.stringify(out, null, 2)
+                    );
+                  }
+                  return exec.summary || JSON.stringify(aiResult, null, 2);
+                })()}
               </pre>
             </div>
           )}

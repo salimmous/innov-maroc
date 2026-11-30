@@ -21,13 +21,17 @@ export default function SettingsAdministrationPage() {
   const queryClient = useQueryClient();
   const router = useRouter();
   const searchParams = useSearchParams();
-  const { user, refreshProfile } = useAuth();
+  const { user, refreshProfile, hasPermission } = useAuth();
+  const canReadIntegrations = hasPermission('integrations:read');
+  const canManageSettings = hasPermission('settings:manage');
+  const canManagePrivacy = hasPermission('privacy:manage');
 
   const paramTab = searchParams.get('tab') as SettingsTab | null;
+  const defaultTab: SettingsTab = canReadIntegrations ? 'integrations' : 'security';
   const [tab, setTab] = useState<SettingsTab>(
     paramTab && ['integrations', 'security', 'privacy', 'backups', 'audit'].includes(paramTab)
       ? paramTab
-      : 'integrations',
+      : defaultTab,
   );
 
   useEffect(() => {
@@ -66,12 +70,13 @@ export default function SettingsAdministrationPage() {
   const integrationsQuery = useQuery({
     queryKey: ['settings-integrations'],
     queryFn: () => apiFetch<any[]>('/integrations'),
+    enabled: Boolean(user && canReadIntegrations),
   });
 
   const outboxQuery = useQuery({
     queryKey: ['settings-outbox'],
     queryFn: () => apiFetch<any>('/integrations/outbox'),
-    enabled: tab === 'integrations',
+    enabled: tab === 'integrations' && Boolean(user && canReadIntegrations),
   });
 
   const dispatchOutboxMutation = useMutation({
@@ -92,30 +97,41 @@ export default function SettingsAdministrationPage() {
       setFeedback('Evenement Outbox remis en file PENDING pour rejeu.');
       queryClient.invalidateQueries({ queryKey: ['settings-outbox'] });
     },
+    onError: (err) => setFeedback((err as Error).message),
   });
 
   const backupsQuery = useQuery({
     queryKey: ['settings-backups'],
     queryFn: () => apiFetch<any[]>('/settings/backups'),
-    enabled: tab === 'backups',
+    enabled: tab === 'backups' && Boolean(user && canManageSettings),
   });
 
   const queuesQuery = useQuery({
     queryKey: ['settings-queues'],
     queryFn: () => apiFetch<any>('/settings/queues'),
-    enabled: tab === 'backups',
+    enabled: tab === 'backups' && Boolean(user && canManageSettings),
+  });
+
+  const replayQueueJobMutation = useMutation({
+    mutationFn: (id: string) =>
+      apiFetch(`/settings/queues/${id}/replay`, { method: 'POST' }),
+    onSuccess: () => {
+      setFeedback('Job Dead-Letter remis en file d execution.');
+      queryClient.invalidateQueries({ queryKey: ['settings-queues'] });
+    },
+    onError: (err) => setFeedback((err as Error).message),
   });
 
   const auditQuery = useQuery({
     queryKey: ['settings-audit'],
     queryFn: () => apiFetch<any[]>('/settings/audit-logs'),
-    enabled: tab === 'audit',
+    enabled: tab === 'audit' && Boolean(user && canManageSettings),
   });
 
   const privacyRequestsQuery = useQuery({
     queryKey: ['settings-privacy-requests'],
     queryFn: () => apiFetch<any[]>('/settings/privacy/requests'),
-    enabled: tab === 'privacy',
+    enabled: tab === 'privacy' && Boolean(user && canManagePrivacy),
   });
 
   const exportPrivacyMutation = useMutation({
@@ -188,6 +204,7 @@ export default function SettingsAdministrationPage() {
         `Archive ${res.data.filename} verifiee (${res.data.sizeBytes} octets, integrite JSON valide).`,
       );
     },
+    onError: (err) => setFeedback((err as Error).message),
   });
 
   const configureAdapterMutation = useMutation({
@@ -204,6 +221,7 @@ export default function SettingsAdministrationPage() {
       setFeedback('Identifiants chiffres en AES-256-GCM et enregistres cote serveur.');
       queryClient.invalidateQueries({ queryKey: ['settings-integrations'] });
     },
+    onError: (err) => setFeedback((err as Error).message),
   });
 
   const createBackupMutation = useMutation({
@@ -212,6 +230,7 @@ export default function SettingsAdministrationPage() {
       setFeedback(`Sauvegarde ${res.data.filename} creee (${res.data.sizeBytes} octets).`);
       queryClient.invalidateQueries({ queryKey: ['settings-backups'] });
     },
+    onError: (err) => setFeedback((err as Error).message),
   });
 
   const setupMfaMutation = useMutation({
@@ -220,6 +239,7 @@ export default function SettingsAdministrationPage() {
         method: 'POST',
       }),
     onSuccess: (res) => setMfaSetupData(res.data),
+    onError: (err) => setFeedback((err as Error).message),
   });
 
   const enableMfaMutation = useMutation({
@@ -320,12 +340,20 @@ export default function SettingsAdministrationPage() {
       <div className="enterprise-tablist" role="tablist" aria-label="Sections Administration">
         {(
           [
-            ['integrations', 'Integrations & Outbox (7)'],
+            ...(canReadIntegrations
+              ? ([['integrations', 'Integrations & Outbox (7)']] as const)
+              : []),
             ['security', 'Settings, MFA & Conformite'],
-            ['privacy', 'Loi 09-08 & RGPD (Portabilite / Oubli)'],
-            ['backups', 'Sauvegardes & Files Background'],
-            ['audit', 'Audit Logs Securite'],
-          ] as const
+            ...(canManagePrivacy
+              ? ([['privacy', 'Loi 09-08 & RGPD (Portabilite / Oubli)']] as const)
+              : []),
+            ...(canManageSettings
+              ? ([
+                  ['backups', 'Sauvegardes & Files Background'],
+                  ['audit', 'Audit Logs Securite'],
+                ] as const)
+              : []),
+          ] as ReadonlyArray<readonly [SettingsTab, string]>
         ).map(([id, label]) => (
           <button
             key={id}
@@ -681,6 +709,46 @@ export default function SettingsAdministrationPage() {
               Creer une Sauvegarde Maintenant
             </button>
           </section>
+
+          {(queuesQuery.data?.data?.deadLetters || []).length > 0 && (
+            <EnterpriseDataTable
+              caption="Jobs Dead-Letter en file d attente"
+              rows={queuesQuery.data?.data?.deadLetters || []}
+              columns={[
+                {
+                  key: 'jobType',
+                  header: 'Type Job',
+                  render: (job: any) => (
+                    <span className="font-mono text-xs font-semibold text-ink">
+                      {job.jobType || job.queueName || 'BACKGROUND_JOB'}
+                    </span>
+                  ),
+                },
+                {
+                  key: 'errorMessage',
+                  header: 'Derniere Erreur',
+                  render: (job: any) => (
+                    <span className="text-xs text-muted">{job.lastError || job.errorMessage || '-'}</span>
+                  ),
+                },
+                {
+                  key: 'actions',
+                  header: 'Action',
+                  hideable: false,
+                  render: (job: any) => (
+                    <button
+                      type="button"
+                      disabled={replayQueueJobMutation.isPending}
+                      onClick={() => replayQueueJobMutation.mutate(job.id)}
+                      className="rounded-control border border-control bg-surface px-2.5 py-1 text-xs font-medium text-ink hover:bg-elevated"
+                    >
+                      Rejouer Job
+                    </button>
+                  ),
+                },
+              ]}
+            />
+          )}
 
           <DataStateView
             loading={backupsQuery.isLoading}

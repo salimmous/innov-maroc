@@ -101,6 +101,7 @@ export default function MarketingGrowthPage() {
       setFeedback('Segment marketing opt-in cree.');
       queryClient.invalidateQueries({ queryKey: ['marketing-segments'] });
     },
+    onError: (err) => setFeedback((err as Error).message),
   });
 
   const createCampaignMutation = useMutation({
@@ -119,6 +120,7 @@ export default function MarketingGrowthPage() {
       );
       queryClient.invalidateQueries({ queryKey: ['marketing-campaigns'] });
     },
+    onError: (err) => setFeedback((err as Error).message),
   });
 
   const launchMutation = useMutation({

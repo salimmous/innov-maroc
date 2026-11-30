@@ -164,6 +164,7 @@ export default function AiAgentsEnterprisePage() {
       queryClient.invalidateQueries({ queryKey: ['ai-gateway-telemetry'] });
       queryClient.invalidateQueries({ queryKey: ['ai-workforce-agents'] });
     },
+    onError: (err) => setFeedback((err as Error).message),
   });
 
   const publishInstructionsMutation = useMutation({
@@ -181,6 +182,7 @@ export default function AiAgentsEnterprisePage() {
       setFeedback(`Nouvelle version d instructions v${res.data.version} publiee et auditee.`);
       queryClient.invalidateQueries({ queryKey: ['ai-workforce-agents'] });
     },
+    onError: (err) => setFeedback((err as Error).message),
   });
 
   const pauseResumeMutation = useMutation({
@@ -190,6 +192,7 @@ export default function AiAgentsEnterprisePage() {
         body: JSON.stringify(pause ? { reason: 'Pause manuelle operateur' } : {}),
       }),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ['ai-workforce-agents'] }),
+    onError: (err) => setFeedback((err as Error).message),
   });
 
   const createSkillMutation = useMutation({
@@ -211,6 +214,7 @@ export default function AiAgentsEnterprisePage() {
       setFeedback('Nouveau skill versionne ajoute au Skills Registry.');
       queryClient.invalidateQueries({ queryKey: ['ai-skills-registry'] });
     },
+    onError: (err) => setFeedback((err as Error).message),
   });
 
   const publishSkillVersionMutation = useMutation({
@@ -226,6 +230,7 @@ export default function AiAgentsEnterprisePage() {
       setFeedback(`Version v${res.data.version} du skill activee.`);
       queryClient.invalidateQueries({ queryKey: ['ai-skills-registry'] });
     },
+    onError: (err) => setFeedback((err as Error).message),
   });
 
   const recordMemoryMutation = useMutation({
@@ -240,6 +245,7 @@ export default function AiAgentsEnterprisePage() {
       setFeedback('Entree enregistree dans la memoire conversationnelle client.');
       queryClient.invalidateQueries({ queryKey: ['ai-customer-memory'] });
     },
+    onError: (err) => setFeedback((err as Error).message),
   });
 
   const runEvalSuiteMutation = useMutation({
@@ -254,6 +260,7 @@ export default function AiAgentsEnterprisePage() {
       );
       queryClient.invalidateQueries({ queryKey: ['ai-eval-runs'] });
     },
+    onError: (err) => setFeedback((err as Error).message),
   });
 
   const reviewExecutionMutation = useMutation({
@@ -266,6 +273,7 @@ export default function AiAgentsEnterprisePage() {
       setFeedback('Decision d approbation IA enregistree dans le journal d audit.');
       queryClient.invalidateQueries({ queryKey: ['ai-executions'] });
     },
+    onError: (err) => setFeedback((err as Error).message),
   });
 
   const agents: any[] = agentsQuery.data?.data || [];
@@ -280,7 +288,7 @@ export default function AiAgentsEnterprisePage() {
 
   const activeAgentsCount = agents.filter((a) => !a.isPaused && a.isActive !== false).length;
   const pendingApprovals = executions.filter(
-    (e) => e.approvalStatus === 'PENDING_APPROVAL',
+    (e) => e.approvalStatus === 'PENDING_APPROVAL' || e.status === 'WAITING_APPROVAL',
   ).length;
   const latestRun = evalRuns[0] || null;
 
