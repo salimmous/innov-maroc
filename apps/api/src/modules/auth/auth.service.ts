@@ -179,6 +179,11 @@ export class AuthService {
 
   async setupMfa(userId: string) {
     const user = await this.prisma.user.findUniqueOrThrow({ where: { id: userId } });
+    if (user.mfaEnabled) {
+      throw new BadRequestException(
+        'MFA is already active. Disable MFA with a valid TOTP code before re-initializing setup.',
+      );
+    }
     const secret = this.crypto.generateTotpSecret();
     const encrypted = this.crypto.encrypt(secret);
     await this.prisma.user.update({
@@ -247,9 +252,19 @@ export class AuthService {
     ipAddress?: string,
     userAgent?: string,
   ) {
-    const accessSecret =
-      this.config.get<string>('JWT_ACCESS_SECRET') ||
-      'innov-maroc-dev-jwt-access-secret-key-change-in-production-2026';
+    const devFallback = 'innov-maroc-dev-jwt-access-secret-key-change-in-production-2026';
+    const configuredSecret = this.config.get<string>('JWT_ACCESS_SECRET')?.trim();
+    if (process.env.NODE_ENV === 'production') {
+      if (
+        !configuredSecret ||
+        configuredSecret === devFallback ||
+        configuredSecret.includes('replace-') ||
+        configuredSecret.length < 32
+      ) {
+        throw new Error('JWT_ACCESS_SECRET must be configured with a strong secret in production');
+      }
+    }
+    const accessSecret = configuredSecret || devFallback;
     const accessTtl = this.config.get<string>('JWT_ACCESS_TTL') || '1h';
 
     const accessToken = await this.jwt.signAsync(

@@ -43,4 +43,32 @@ describe('CryptoService (AES-256-GCM, HMAC, TOTP RFC 6238)', () => {
     expect(service.safeCompare(sig1, sig2)).toBe(true);
     expect(service.safeCompare(sig1, sigOther)).toBe(false);
   });
+
+  it('fails fast in production if ENCRYPTION_MASTER_KEY is missing or insecure', () => {
+    const prevEnv = process.env.NODE_ENV;
+    process.env.NODE_ENV = 'production';
+    try {
+      expect(() => new CryptoService(new ConfigService({}))).toThrow(
+        'ENCRYPTION_MASTER_KEY',
+      );
+      expect(
+        () =>
+          new CryptoService(
+            new ConfigService({
+              ENCRYPTION_MASTER_KEY:
+                '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+            }),
+          ),
+      ).toThrow('ENCRYPTION_MASTER_KEY');
+      const validProd = new CryptoService(
+        new ConfigService({
+          ENCRYPTION_MASTER_KEY:
+            '9f8e7d6c5b4a3928172635445566778899aabbccddeeff001122334455667788',
+        }),
+      );
+      expect(validProd.decrypt(validProd.encrypt('secret'))).toBe('secret');
+    } finally {
+      process.env.NODE_ENV = prevEnv;
+    }
+  });
 });

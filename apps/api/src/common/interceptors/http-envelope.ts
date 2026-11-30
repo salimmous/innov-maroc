@@ -104,14 +104,26 @@ export class EnvelopeAndAuditInterceptor implements NestInterceptor {
     );
   }
 
-  private redactSecrets(input: unknown): Record<string, unknown> {
-    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+  private redactSecrets(input: unknown, depth = 0): Record<string, unknown> {
+    if (!input || typeof input !== 'object' || Array.isArray(input) || depth > 8) {
       return {};
     }
-    const sensitive = /password|secret|token|key|authorization|totp|code/i;
+    const sensitive = /password|secret|token|key|authorization|totp|code|credential|cookie|apikey/i;
+    const redactValue = (val: unknown, level: number): unknown => {
+      if (level > 8 || val === null || val === undefined) return val;
+      if (Array.isArray(val)) return val.map((item) => redactValue(item, level + 1));
+      if (typeof val === 'object') {
+        const nested: Record<string, unknown> = {};
+        for (const [nk, nv] of Object.entries(val as Record<string, unknown>)) {
+          nested[nk] = sensitive.test(nk) ? '[REDACTED]' : redactValue(nv, level + 1);
+        }
+        return nested;
+      }
+      return val;
+    };
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(input as Record<string, unknown>)) {
-      out[k] = sensitive.test(k) ? '[REDACTED]' : v;
+      out[k] = sensitive.test(k) ? '[REDACTED]' : redactValue(v, depth + 1);
     }
     return out;
   }

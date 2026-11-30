@@ -6,7 +6,7 @@ import { AppModule } from './app.module';
 
 async function bootstrap(): Promise<void> {
   const logger = new Logger('Bootstrap');
-  const app = await NestFactory.create(AppModule);
+  const app = await NestFactory.create(AppModule, { rawBody: true });
 
   app.use(helmet());
 
@@ -22,25 +22,31 @@ async function bootstrap(): Promise<void> {
 
   app.useGlobalPipes(
     new ValidationPipe({
-      whitelist: false,
+      whitelist: true,
+      forbidNonWhitelisted: true,
       transform: true,
     }),
   );
 
-  const swaggerCfg = new DocumentBuilder()
-    .setTitle('INNOV MAROC Business OS API')
-    .setDescription(
-      'Enterprise CRM, Training ERP, Commercial Finance, Unified Communications (Outlook + WhatsApp), AI Agents & Automations API',
-    )
-    .setVersion('1.0.0')
-    .addBearerAuth()
-    .build();
-  const document = SwaggerModule.createDocument(app, swaggerCfg);
-  SwaggerModule.setup('api/docs', app, document);
+  const isProd = process.env.NODE_ENV === 'production';
+  if (!isProd || process.env.ENABLE_SWAGGER === 'true') {
+    const swaggerCfg = new DocumentBuilder()
+      .setTitle('INNOV MAROC Business OS API')
+      .setDescription(
+        'Enterprise CRM, Training ERP, Commercial Finance, Unified Communications (Outlook + WhatsApp), AI Agents & Automations API',
+      )
+      .setVersion('1.0.0')
+      .addBearerAuth()
+      .build();
+    const document = SwaggerModule.createDocument(app, swaggerCfg);
+    SwaggerModule.setup('api/docs', app, document);
+  }
 
   const port = Number(process.env.API_PORT || 4000);
   await app.listen(port);
-  logger.log(`INNOV MAROC API listening on http://localhost:${port}/api/v1 (Swagger: /api/docs)`);
+  logger.log(
+    `INNOV MAROC API listening on http://localhost:${port}/api/v1${!isProd || process.env.ENABLE_SWAGGER === 'true' ? ' (Swagger: /api/docs)' : ''}`,
+  );
 }
 
 bootstrap();

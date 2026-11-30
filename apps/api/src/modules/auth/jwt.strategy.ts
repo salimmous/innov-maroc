@@ -16,12 +16,22 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     config: ConfigService,
     private readonly prisma: PrismaService,
   ) {
+    const devFallback = 'innov-maroc-dev-jwt-access-secret-key-change-in-production-2026';
+    const configuredSecret = config.get<string>('JWT_ACCESS_SECRET')?.trim();
+    if (process.env.NODE_ENV === 'production') {
+      if (
+        !configuredSecret ||
+        configuredSecret === devFallback ||
+        configuredSecret.includes('replace-') ||
+        configuredSecret.length < 32
+      ) {
+        throw new Error('JWT_ACCESS_SECRET must be configured with a strong secret in production');
+      }
+    }
     super({
       jwtFromRequest: ExtractJwt.fromAuthHeaderAsBearerToken(),
       ignoreExpiration: false,
-      secretOrKey:
-        config.get<string>('JWT_ACCESS_SECRET') ||
-        'innov-maroc-dev-jwt-access-secret-key-change-in-production-2026',
+      secretOrKey: configuredSecret || devFallback,
     });
   }
 

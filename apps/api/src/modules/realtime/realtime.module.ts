@@ -8,8 +8,13 @@ import { JwtModule, JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import { Server, Socket } from 'socket.io';
 
+const WS_ALLOWED_ORIGINS = (process.env.CORS_ORIGINS || 'http://localhost:3000')
+  .split(',')
+  .map((o) => o.trim())
+  .filter(Boolean);
+
 @WebSocketGateway({
-  cors: { origin: '*', credentials: true },
+  cors: { origin: WS_ALLOWED_ORIGINS, credentials: true },
   namespace: '/events',
 })
 @Injectable()
@@ -33,9 +38,14 @@ export class RealtimeGateway implements OnGatewayConnection {
         client.disconnect();
         return;
       }
+      const envSecret = this.config.get<string>('JWT_ACCESS_SECRET')?.trim();
+      if (!envSecret && process.env.NODE_ENV === 'production') {
+        this.logger.error('JWT_ACCESS_SECRET must be set in production');
+        client.disconnect();
+        return;
+      }
       const secret =
-        this.config.get<string>('JWT_ACCESS_SECRET') ||
-        'innov-maroc-dev-jwt-access-secret-key-change-in-production-2026';
+        envSecret || 'innov-maroc-dev-jwt-access-secret-key-change-in-production-2026';
       const payload = await this.jwt.verifyAsync<{ sub: string }>(rawToken, { secret });
       client.join(`user:${payload.sub}`);
       client.join('org:innov-maroc');

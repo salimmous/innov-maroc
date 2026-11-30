@@ -2,6 +2,7 @@ import {
   BadRequestException,
   Body,
   Controller,
+  ForbiddenException,
   Get,
   Injectable,
   Module,
@@ -14,6 +15,7 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
+import * as crypto from 'node:crypto';
 import * as bcrypt from 'bcryptjs';
 import {
   EmployeeAttendanceState,
@@ -130,7 +132,7 @@ export class TeamService {
     departmentId?: string;
     roleCode: string;
     workloadCapacity?: number;
-  }) {
+  }, actor?: AuthenticatedUser) {
     const email = input.email.trim().toLowerCase();
     const existing = await this.prisma.user.findUnique({ where: { email } });
     if (existing) {
@@ -141,8 +143,18 @@ export class TeamService {
     if (!role) {
       throw new BadRequestException(`Unknown role code: ${input.roleCode}`);
     }
+    const isSuperAdmin = Boolean(actor?.roles?.includes('SUPER_ADMIN'));
+    if (
+      actor &&
+      (role.code === 'SUPER_ADMIN' || role.code === 'COMPANY_OWNER') &&
+      !isSuperAdmin
+    ) {
+      throw new ForbiddenException(
+        'Only SUPER_ADMIN may provision SUPER_ADMIN or COMPANY_OWNER accounts',
+      );
+    }
 
-    const rawPassword = input.password || 'InnovStaff2026!';
+    const rawPassword = input.password || crypto.randomBytes(16).toString('base64url');
     const passwordHash = await bcrypt.hash(rawPassword, 12);
     const empCount = await this.prisma.employee.count();
     const employeeCode =
@@ -194,9 +206,26 @@ export class TeamService {
       jobPosition?: string;
       workloadCapacity?: number;
     },
+    actor?: AuthenticatedUser,
   ) {
-    const emp = await this.prisma.employee.findUnique({ where: { id: employeeId } });
+    const emp = await this.prisma.employee.findUnique({
+      where: { id: employeeId },
+      include: { primaryRole: true },
+    });
     if (!emp) throw new NotFoundException('Employee not found');
+
+    const isSuperAdmin = Boolean(actor?.roles?.includes('SUPER_ADMIN'));
+    if (
+      actor &&
+      (emp.primaryRole?.code === 'SUPER_ADMIN' ||
+        body.roleCode === 'SUPER_ADMIN' ||
+        body.roleCode === 'COMPANY_OWNER') &&
+      !isSuperAdmin
+    ) {
+      throw new ForbiddenException(
+        'Only SUPER_ADMIN may modify or assign SUPER_ADMIN / COMPANY_OWNER roles',
+      );
+    }
 
     if (body.isActive !== undefined) {
       await this.prisma.user.update({
@@ -274,7 +303,27 @@ export class TeamService {
     return { roles, permissions };
   }
 
-  async updateRolePermissions(roleId: string, permissionCodes: string[]) {
+  async updateRolePermissions(
+    roleId: string,
+    permissionCodes: string[],
+    actor?: AuthenticatedUser,
+  ) {
+    const targetRole = await this.prisma.role.findUnique({ where: { id: roleId } });
+    if (!targetRole) throw new NotFoundException('Role not found');
+
+    const isSuperAdmin = Boolean(actor?.roles?.includes('SUPER_ADMIN'));
+    if (actor && !isSuperAdmin) {
+      if (targetRole.code === 'SUPER_ADMIN' || targetRole.code === 'COMPANY_OWNER') {
+        throw new ForbiddenException('Only SUPER_ADMIN may modify executive role permissions');
+      }
+      const unauthorized = permissionCodes.filter((code) => !actor.permissions.includes(code));
+      if (unauthorized.length > 0) {
+        throw new ForbiddenException(
+          `Cannot grant permissions you do not hold: ${unauthorized.join(', ')}`,
+        );
+      }
+    }
+
     const perms = await this.prisma.permission.findMany({
       where: { code: { in: permissionCodes } },
     });
@@ -594,14 +643,21 @@ export class TeamController {
   @Post('employees')
   @RequirePermissions('team:write')
   @ApiOperation({ summary: 'Provision employee profile, user account, and RBAC role' })
-  createEmployee(@Body() body: Record<string, any>) {
-    return this.teamService.createEmployee(body as any);
+  createEmployee(
+    @Body() body: Record<string, any>,
+    @CurrentUser() user: AuthenticatedUser,
+  ) {
+    return this.teamService.createEmployee(body as any, user);
   }
 
   @Patch('employees/:id')
   @RequirePermissions('team:write')
-  updateEmployee(@Param('id') id: string, @Body() body: Record<string, any>) {
-    return this.teamService.updateEmployeeRoleAndStatus(id, body);
+  updateEmployee(
+    @Param('id') id: string,
+    @Body() body: Record<string, any>,
+    @CurrentUser() user: AuthenticatedUser,
+  ) {
+    return this.teamService.updateEmployeeRoleAndStatus(id, body, user);
   }
 
   @Get('departments')
@@ -627,8 +683,9 @@ export class TeamController {
   updateRolePermissions(
     @Param('id') id: string,
     @Body() body: { permissionCodes: string[] },
+    @CurrentUser() user: AuthenticatedUser,
   ) {
-    return this.teamService.updateRolePermissions(id, body.permissionCodes || []);
+    return this.teamService.updateRolePermissions(id, body.permissionCodes || [], user);
   }
 
   @Get('performance')

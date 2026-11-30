@@ -246,6 +246,17 @@ export class DocumentsService {
   async softDelete(documentId: string, user: AuthenticatedUser, ipAddress?: string) {
     const doc = await this.prisma.document.findFirst({ where: { id: documentId, deletedAt: null } });
     if (!doc) throw new NotFoundException('Document not found');
+    const isAdmin =
+      user.roles.includes('SUPER_ADMIN') || user.roles.includes('COMPANY_OWNER');
+    if (
+      doc.accessPermission &&
+      !isAdmin &&
+      !user.permissions.includes(doc.accessPermission)
+    ) {
+      throw new ForbiddenException(
+        `Missing required permission ${doc.accessPermission} to delete this document`,
+      );
+    }
     await this.prisma.document.update({
       where: { id: documentId },
       data: { deletedAt: new Date() },
@@ -410,7 +421,7 @@ export class DocumentsController {
   @Post('upload')
   @RequirePermissions('documents:write')
   @ApiConsumes('multipart/form-data')
-  @UseInterceptors(FileInterceptor('file'))
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: 25 * 1024 * 1024 } }))
   @ApiOperation({ summary: 'Upload validated file with SHA-256 checksum, versioning, and access log' })
   upload(
     @UploadedFile() file: any,

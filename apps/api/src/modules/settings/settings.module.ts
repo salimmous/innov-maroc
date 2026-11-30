@@ -10,6 +10,7 @@ import {
   Post,
   Put,
   Query,
+  ServiceUnavailableException,
   UseGuards,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
@@ -52,19 +53,17 @@ export class SettingsService {
     } catch {
       dbOk = false;
     }
-    const [queue, integrations] = await Promise.all([
-      this.jobs.getQueueStats(),
-      this.prisma.integrationAccount.findMany({
-        select: { adapterKey: true, connectionState: true, lastCheckedAt: true, lastErrorMessage: true },
-      }),
-    ]);
+    if (!dbOk) {
+      throw new ServiceUnavailableException({
+        status: 'degraded',
+        timestamp: new Date().toISOString(),
+        database: 'disconnected',
+      });
+    }
     return {
-      status: dbOk ? 'ok' : 'degraded',
+      status: 'ok',
       timestamp: new Date().toISOString(),
-      database: dbOk ? 'connected' : 'disconnected',
-      queueMode: queue.mode,
-      deadLetterCount: queue.deadLetters.length,
-      integrationsSummary: integrations,
+      database: 'connected',
     };
   }
 

@@ -2,6 +2,7 @@ import {
   BadRequestException,
   Body,
   Controller,
+  ForbiddenException,
   Get,
   Injectable,
   Module,
@@ -154,9 +155,22 @@ export class TasksService {
     return task;
   }
 
-  async updateTaskStatus(taskId: string, status: TaskStatus, actorId: string) {
+  async updateTaskStatus(taskId: string, status: TaskStatus, actor: AuthenticatedUser) {
     const existing = await this.prisma.task.findFirst({ where: { id: taskId, deletedAt: null } });
     if (!existing) throw new NotFoundException('Task not found');
+
+    const isSupervisor =
+      actor.roles.includes('SUPER_ADMIN') ||
+      actor.roles.includes('COMPANY_OWNER') ||
+      actor.roles.includes('MANAGER') ||
+      actor.permissions.includes('team:write');
+    if (
+      !isSupervisor &&
+      existing.assigneeId !== actor.id &&
+      existing.creatorId !== actor.id
+    ) {
+      throw new ForbiddenException('You can only update tasks assigned to or created by you');
+    }
 
     const completedAt = status === TaskStatus.COMPLETED ? new Date() : null;
     const updated = await this.prisma.task.update({
@@ -177,7 +191,7 @@ export class TasksService {
           taskType: existing.taskType,
           priority: existing.priority,
           assigneeId: existing.assigneeId,
-          creatorId: actorId,
+          creatorId: actor.id,
           dueAt: nextDue,
           recurrenceRule: existing.recurrenceRule,
           projectId: existing.projectId,
@@ -295,7 +309,7 @@ export class TasksController {
     @Body() body: { status: TaskStatus },
     @CurrentUser() user: AuthenticatedUser,
   ) {
-    return this.tasksService.updateTaskStatus(id, body.status, user.id);
+    return this.tasksService.updateTaskStatus(id, body.status, user);
   }
 }
 
