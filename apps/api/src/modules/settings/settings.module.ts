@@ -24,7 +24,13 @@ import {
   RequirePermissions,
 } from '../../common/decorators/auth.decorators';
 import { JwtAuthGuard, PermissionsGuard } from '../../common/guards/rbac.guards';
+import { CryptoService } from '../../common/crypto/crypto.service';
 import { JobsService } from '../jobs/jobs.module';
+import {
+  CreateErasureRequestDto,
+  PrivacyExportDto,
+  UpdateSettingDto,
+} from './dto/settings.dto';
 
 @Injectable()
 export class SettingsService {
@@ -33,16 +39,14 @@ export class SettingsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly jobs: JobsService,
+    private readonly crypto: CryptoService,
   ) {
     this.backupDir = path.resolve(process.env.BACKUP_LOCAL_DIR || './backups');
     fs.mkdirSync(this.backupDir, { recursive: true });
   }
 
   private async nextCode(prefix: string, countFn: () => Promise<number>): Promise<string> {
-    const year = new Date().getFullYear();
-    const count = await countFn();
-    const rand = Math.floor(100 + Math.random() * 900);
-    return `${prefix}-${year}-${String(count + 1).padStart(4, '0')}-${rand}`;
+    return this.prisma.nextDocumentReference(prefix, countFn);
   }
 
   async getHealthStatus() {
@@ -89,7 +93,7 @@ export class SettingsService {
 
   async createDatabaseSnapshotBackup() {
     const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-    const filename = `innov-maroc-backup-${timestamp}.json`;
+    const filename = `innov-maroc-backup-${timestamp}.enc.json`;
     const filePath = path.join(this.backupDir, filename);
 
     const [
@@ -108,7 +112,7 @@ export class SettingsService {
       supportTickets,
       projects,
     ] = await Promise.all([
-      this.prisma.systemSetting.findMany(),
+      this.prisma.systemSetting.findMany({ take: 500 }),
       this.prisma.customer.findMany(),
       this.prisma.company.findMany(),
       this.prisma.contact.findMany(),
@@ -124,24 +128,27 @@ export class SettingsService {
       this.prisma.project.findMany(),
     ]);
 
+    const createdAt = new Date().toISOString();
+    const counts = {
+      settings: settings.length,
+      customers: customers.length,
+      companies: companies.length,
+      contacts: contacts.length,
+      leads: leads.length,
+      quotations: quotations.length,
+      invoices: invoices.length,
+      payments: payments.length,
+      sessions: sessions.length,
+      registrations: registrations.length,
+      knowledge: knowledge.length,
+      contracts: contracts.length,
+      supportTickets: supportTickets.length,
+      projects: projects.length,
+    };
+
     const snapshot = {
-      createdAt: new Date().toISOString(),
-      counts: {
-        settings: settings.length,
-        customers: customers.length,
-        companies: companies.length,
-        contacts: contacts.length,
-        leads: leads.length,
-        quotations: quotations.length,
-        invoices: invoices.length,
-        payments: payments.length,
-        sessions: sessions.length,
-        registrations: registrations.length,
-        knowledge: knowledge.length,
-        contracts: contracts.length,
-        supportTickets: supportTickets.length,
-        projects: projects.length,
-      },
+      createdAt,
+      counts,
       data: {
         settings,
         customers,
@@ -160,13 +167,28 @@ export class SettingsService {
       },
     };
 
-    const raw = JSON.stringify(snapshot, null, 2);
-    fs.writeFileSync(filePath, raw, 'utf8');
+    const raw = JSON.stringify(snapshot);
+    const payloadSha256 = this.crypto.sha256(raw);
+    const encryptedEnvelope = JSON.stringify(
+      {
+        format: 'INNOV_ENCRYPTED_BACKUP_V1',
+        algorithm: 'aes-256-gcm',
+        createdAt,
+        payloadSha256,
+        counts,
+        ciphertext: this.crypto.encrypt(raw),
+      },
+      null,
+      2,
+    );
+    fs.writeFileSync(filePath, encryptedEnvelope, { encoding: 'utf8', mode: 0o600 });
     return {
       filename,
-      sizeBytes: Buffer.byteLength(raw, 'utf8'),
-      counts: snapshot.counts,
-      createdAt: snapshot.createdAt,
+      encrypted: true,
+      payloadSha256,
+      sizeBytes: Buffer.byteLength(encryptedEnvelope, 'utf8'),
+      counts,
+      createdAt,
     };
   }
 
@@ -180,6 +202,7 @@ export class SettingsService {
       const stat = fs.statSync(path.join(this.backupDir, filename));
       return {
         filename,
+        encrypted: filename.endsWith('.enc.json'),
         sizeBytes: stat.size,
         createdAt: stat.mtime.toISOString(),
       };
@@ -193,9 +216,37 @@ export class SettingsService {
       throw new NotFoundException(`Backup snapshot ${safeName} not found`);
     }
     const raw = fs.readFileSync(fullPath, 'utf8');
-    const parsed = JSON.parse(raw) as { createdAt?: string; counts?: Record<string, number> };
+    const parsed = JSON.parse(raw) as {
+      format?: string;
+      ciphertext?: string;
+      payloadSha256?: string;
+      createdAt?: string;
+      counts?: Record<string, number>;
+    };
+
+    if (parsed?.format === 'INNOV_ENCRYPTED_BACKUP_V1' && parsed.ciphertext && parsed.payloadSha256) {
+      const decrypted = this.crypto.decrypt(parsed.ciphertext);
+      const actualHash = this.crypto.sha256(decrypted);
+      const decryptedObj = JSON.parse(decrypted) as {
+        createdAt?: string;
+        counts?: Record<string, number>;
+      };
+      const verified =
+        this.crypto.safeCompare(actualHash, parsed.payloadSha256) &&
+        Boolean(decryptedObj?.createdAt && decryptedObj?.counts);
+      return {
+        verified,
+        encrypted: true,
+        filename: safeName,
+        sizeBytes: Buffer.byteLength(raw, 'utf8'),
+        createdAt: decryptedObj.createdAt || parsed.createdAt || null,
+        counts: decryptedObj.counts || parsed.counts || {},
+      };
+    }
+
     return {
       verified: Boolean(parsed?.createdAt && parsed?.counts),
+      encrypted: false,
       filename: safeName,
       sizeBytes: Buffer.byteLength(raw, 'utf8'),
       createdAt: parsed.createdAt || null,
@@ -245,33 +296,45 @@ export class SettingsService {
     });
 
     const resolvedCustomerId = input.customerId || identity?.customerId || null;
+    const customer = resolvedCustomerId
+      ? await this.prisma.customer.findUnique({
+          where: { id: resolvedCustomerId },
+          include: { company: true },
+        })
+      : null;
+
     const resolvedEmail =
       normalizedEmail ||
       identity?.primaryEmail ||
-      (resolvedCustomerId
-        ? (await this.prisma.customer.findUnique({ where: { id: resolvedCustomerId } }))?.billingEmail
-        : null) ||
+      customer?.billingEmail ||
       'unknown@subject.local';
 
-    const [contacts, customer, communications, quotations, invoices, registrations, supportTickets] =
+    const contactOr = [
+      ...(resolvedEmail !== 'unknown@subject.local'
+        ? [{ email: { equals: resolvedEmail, mode: 'insensitive' as const } }]
+        : []),
+      ...(identity?.primaryContactId ? [{ id: identity.primaryContactId }] : []),
+      ...(customer?.contactId ? [{ id: customer.contactId }] : []),
+    ];
+
+    const [contacts, communications, quotations, invoices, registrations, supportTickets] =
       await Promise.all([
-        this.prisma.contact.findMany({
-          where: {
-            deletedAt: null,
-            ...(resolvedEmail !== 'unknown@subject.local'
-              ? { email: { equals: resolvedEmail, mode: 'insensitive' } }
-              : { id: identity?.primaryContactId || undefined }),
-          },
-        }),
-        resolvedCustomerId
-          ? this.prisma.customer.findUnique({
-              where: { id: resolvedCustomerId },
-              include: { company: true },
+        contactOr.length > 0
+          ? this.prisma.contact.findMany({
+              where: {
+                deletedAt: null,
+                OR: contactOr,
+              },
             })
-          : Promise.resolve(null),
-        identity
+          : Promise.resolve([]),
+        identity || resolvedCustomerId
           ? this.prisma.communicationThread.findMany({
-              where: { identityId: identity.id },
+              where: {
+                OR: [
+                  ...(identity ? [{ identityId: identity.id }] : []),
+                  ...(resolvedCustomerId ? [{ customerId: resolvedCustomerId }] : []),
+                ],
+              },
               include: { messages: true },
             })
           : Promise.resolve([]),
@@ -318,6 +381,10 @@ export class SettingsService {
         identityId: identity?.id || null,
         customerId: resolvedCustomerId,
         subjectEmail: resolvedEmail,
+        subjectHash:
+          resolvedEmail !== 'unknown@subject.local'
+            ? this.crypto.sha256(resolvedEmail.toLowerCase())
+            : null,
         regulation: input.regulation || 'MOROCCO_LAW_09_08',
         reason: 'Droit d acces et portabilite des donnees personnelles (Loi 09-08 / RGPD)',
         status: 'COMPLETED',
@@ -382,6 +449,7 @@ export class SettingsService {
         identityId: identity?.id || input.identityId || null,
         customerId: identity?.customerId || input.customerId || null,
         subjectEmail: email,
+        subjectHash: this.crypto.sha256(email),
         regulation: input.regulation || 'MOROCCO_LAW_09_08',
         reason: input.reason.trim(),
         status: 'PENDING_REVIEW',
@@ -399,6 +467,12 @@ export class SettingsService {
 
     const anonymizedEmail = `anonymized-${reqRecord.id.slice(0, 8)}@redacted.innov-maroc.local`;
     const subjectEmail = reqRecord.subjectEmail.toLowerCase();
+    const subjectHash = reqRecord.subjectHash || this.crypto.sha256(subjectEmail);
+    const matchingContacts = await this.prisma.contact.findMany({
+      where: { email: { equals: subjectEmail, mode: 'insensitive' } },
+      select: { id: true },
+    });
+    const contactIds = matchingContacts.map((c) => c.id);
 
     await this.prisma.$transaction(async (tx) => {
       await tx.contact.updateMany({
@@ -446,22 +520,147 @@ export class SettingsService {
       }
 
       if (reqRecord.customerId) {
-        // Statutory accounting retention: keep Customer & Invoices intact for Moroccan tax law, scrub personal contact fields
+        // Statutory accounting retention: preserve Customer entity & Invoices for Moroccan tax law while scrubbing personal billing contacts
+        await tx.customer.update({
+          where: { id: reqRecord.customerId },
+          data: {
+            billingEmail: anonymizedEmail,
+            billingPhone: null,
+            billingAddress: null,
+          },
+        });
         await tx.portalAccessToken.updateMany({
           where: { customerId: reqRecord.customerId, revokedAt: null },
-          data: { revokedAt: new Date() },
+          data: { revokedAt: new Date(), email: anonymizedEmail },
         });
       }
 
-      await tx.suppressionEntry.upsert({
-        where: { email: subjectEmail },
-        update: { reason: 'PRIVACY_ERASURE_LAW_09_08' },
-        create: { email: subjectEmail, reason: 'PRIVACY_ERASURE_LAW_09_08' },
+      // Scrub communications, email & WhatsApp personal text referencing subject
+      await tx.communicationMessage.updateMany({
+        where: {
+          OR: [
+            { senderAddress: { equals: subjectEmail, mode: 'insensitive' } },
+            { recipientAddress: { equals: subjectEmail, mode: 'insensitive' } },
+            ...(reqRecord.identityId
+              ? [{ thread: { identityId: reqRecord.identityId } }]
+              : []),
+          ],
+        },
+        data: {
+          senderAddress: anonymizedEmail,
+          senderName: '[ANONYMISE LOI 09-08]',
+          recipientAddress: anonymizedEmail,
+          contentText: '[Contenu efface conformement a la Loi 09-08]',
+          contentHtml: '',
+        },
+      });
+
+      await tx.emailMessage.updateMany({
+        where: {
+          OR: [
+            { fromEmail: { equals: subjectEmail, mode: 'insensitive' } },
+            ...(contactIds.length > 0 ? [{ thread: { contactId: { in: contactIds } } }] : []),
+          ],
+        },
+        data: {
+          fromEmail: anonymizedEmail,
+          fromName: '[ANONYMISE LOI 09-08]',
+          toRecipientsJson: [anonymizedEmail],
+          ccRecipientsJson: [],
+          bodyText: '[Contenu efface conformement a la Loi 09-08]',
+          bodyHtmlSanitized: '',
+        },
+      });
+
+      if (contactIds.length > 0 || reqRecord.customerId) {
+        await tx.whatsappConversation.updateMany({
+          where: {
+            OR: [
+              ...(contactIds.length > 0 ? [{ contactId: { in: contactIds } }] : []),
+              ...(reqRecord.customerId ? [{ customerId: reqRecord.customerId }] : []),
+            ],
+          },
+          data: {
+            profileName: '[ANONYMISE LOI 09-08]',
+            optInGranted: false,
+          },
+        });
+        await tx.whatsappMessage.updateMany({
+          where: {
+            conversation: {
+              OR: [
+                ...(contactIds.length > 0 ? [{ contactId: { in: contactIds } }] : []),
+                ...(reqRecord.customerId ? [{ customerId: reqRecord.customerId }] : []),
+              ],
+            },
+          },
+          data: {
+            content: '[Message efface conformement a la Loi 09-08]',
+          },
+        });
+      }
+
+      await tx.supportTicket.updateMany({
+        where: {
+          OR: [
+            ...(reqRecord.identityId ? [{ identityId: reqRecord.identityId }] : []),
+            ...(reqRecord.customerId ? [{ customerId: reqRecord.customerId }] : []),
+            ...(contactIds.length > 0 ? [{ contactId: { in: contactIds } }] : []),
+          ],
+        },
+        data: {
+          description: '[Donnees personnelles du ticket anonymisees - Loi 09-08]',
+        },
+      });
+
+      const hashedSuppressionAlias = `erased-${subjectHash.slice(0, 16)}@redacted.cndp`;
+      const existingSuppression = await tx.suppressionEntry.findFirst({
+        where: { OR: [{ emailHash: subjectHash }, { email: subjectEmail }] },
+      });
+      if (existingSuppression) {
+        await tx.suppressionEntry.update({
+          where: { id: existingSuppression.id },
+          data: {
+            email: hashedSuppressionAlias,
+            emailHash: subjectHash,
+            reason: 'PRIVACY_ERASURE_LAW_09_08',
+          },
+        });
+      } else {
+        await tx.suppressionEntry.create({
+          data: {
+            email: hashedSuppressionAlias,
+            emailHash: subjectHash,
+            reason: 'PRIVACY_ERASURE_LAW_09_08',
+          },
+        });
+      }
+
+      await tx.suppressionRecord.updateMany({
+        where: {
+          OR: [
+            { email: { equals: subjectEmail, mode: 'insensitive' } },
+            ...(reqRecord.identityId ? [{ identityId: reqRecord.identityId }] : []),
+            ...(contactIds.length > 0 ? [{ contactId: { in: contactIds } }] : []),
+          ],
+        },
+        data: {
+          email: null,
+          phone: null,
+          isActive: true,
+        },
+      });
+
+      await tx.auditLog.updateMany({
+        where: { actorEmail: { equals: subjectEmail, mode: 'insensitive' } },
+        data: { actorEmail: hashedSuppressionAlias },
       });
 
       await tx.dataPrivacyRequest.update({
         where: { id: reqRecord.id },
         data: {
+          subjectEmail: hashedSuppressionAlias,
+          subjectHash,
           status: 'COMPLETED',
           executedByUserId: actorUser.id,
           executedAt: new Date(),
@@ -477,8 +676,10 @@ export class SettingsService {
           entityId: reqRecord.id,
           afterJson: {
             regulation: reqRecord.regulation,
+            subjectHash,
             statutoryAccountingPreserved: true,
             portalTokensRevoked: true,
+            communicationsScrubbed: true,
           },
         },
       });
@@ -518,7 +719,7 @@ export class SettingsController {
   updateSetting(
     @Param('key') keyParam: string,
     @Query('description') description: string | undefined,
-    @Body() body: { key?: string; valueJson: Record<string, unknown> },
+    @Body() body: UpdateSettingDto,
   ) {
     return this.settingsService.updateSetting(
       keyParam || body.key || 'custom',
@@ -541,6 +742,14 @@ export class SettingsController {
   @Get('settings/queues')
   queues() {
     return this.jobs.getQueueStats();
+  }
+
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, PermissionsGuard)
+  @RequirePermissions('settings:manage')
+  @Post('settings/queues/:id/replay')
+  replayQueueJob(@Param('id') id: string) {
+    return this.jobs.replayDeadLetterJob(id);
   }
 
   @ApiBearerAuth()
@@ -581,16 +790,16 @@ export class SettingsController {
   @RequirePermissions('privacy:manage')
   @Post('settings/privacy/export')
   @ApiOperation({ summary: 'Export complete GDPR / Moroccan Law 09-08 subject data portability archive' })
-  exportPrivacyData(@Body() body: Record<string, any>, @CurrentUser() user: AuthenticatedUser) {
-    return this.settingsService.exportSubjectData(body as any, user);
+  exportPrivacyData(@Body() body: PrivacyExportDto, @CurrentUser() user: AuthenticatedUser) {
+    return this.settingsService.exportSubjectData(body, user);
   }
 
   @ApiBearerAuth()
   @UseGuards(JwtAuthGuard, PermissionsGuard)
   @RequirePermissions('privacy:manage')
   @Post('settings/privacy/erasure-requests')
-  createErasureRequest(@Body() body: Record<string, any>, @CurrentUser() user: AuthenticatedUser) {
-    return this.settingsService.createErasureRequest(body as any, user);
+  createErasureRequest(@Body() body: CreateErasureRequestDto, @CurrentUser() user: AuthenticatedUser) {
+    return this.settingsService.createErasureRequest(body, user);
   }
 
   @ApiBearerAuth()

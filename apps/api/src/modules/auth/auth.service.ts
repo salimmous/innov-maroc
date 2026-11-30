@@ -13,6 +13,8 @@ import { ChangePasswordDto, LoginDto } from './dto/auth.dto';
 
 @Injectable()
 export class AuthService {
+  private readonly failedLogins = new Map<string, { count: number; lockedUntil: number }>();
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly jwt: JwtService,
@@ -20,8 +22,28 @@ export class AuthService {
     private readonly crypto: CryptoService,
   ) {}
 
+  private assertNotLockedOut(email: string): void {
+    const entry = this.failedLogins.get(email);
+    if (!entry) return;
+    if (entry.lockedUntil > Date.now()) {
+      throw new UnauthorizedException('Account temporarily locked due to repeated failed attempts');
+    }
+    if (Date.now() - entry.lockedUntil > 15 * 60 * 1000 && entry.lockedUntil > 0) {
+      this.failedLogins.delete(email);
+    }
+  }
+
+  private recordFailedLogin(email: string): void {
+    const prev = this.failedLogins.get(email);
+    const nextCount = (prev?.count || 0) + 1;
+    const lockedUntil = nextCount >= 5 ? Date.now() + 5 * 60 * 1000 : prev?.lockedUntil || 0;
+    this.failedLogins.set(email, { count: nextCount, lockedUntil });
+  }
+
   async login(dto: LoginDto, ipAddress?: string, userAgent?: string) {
     const email = dto.email.trim().toLowerCase();
+    this.assertNotLockedOut(email);
+
     const user = await this.prisma.user.findUnique({
       where: { email },
       include: {
@@ -38,14 +60,17 @@ export class AuthService {
     });
 
     if (!user || !user.isActive || user.deletedAt) {
+      this.recordFailedLogin(email);
       throw new UnauthorizedException('Invalid credentials');
     }
 
     const passwordValid = await bcrypt.compare(dto.password, user.passwordHash);
     if (!passwordValid) {
+      this.recordFailedLogin(email);
       throw new UnauthorizedException('Invalid credentials');
     }
 
+    let matchedTotpStep: number | null = null;
     if (user.mfaEnabled && user.mfaSecretEncrypted) {
       if (!dto.totpCode) {
         return {
@@ -56,17 +81,35 @@ export class AuthService {
         };
       }
       const secret = this.crypto.decrypt(user.mfaSecretEncrypted);
-      if (!this.crypto.verifyTotpCode(secret, dto.totpCode)) {
-        throw new UnauthorizedException('Invalid MFA verification code');
+      const totpCheck = this.crypto.verifyTotpCodeWithStep(secret, dto.totpCode);
+      if (
+        !totpCheck.valid ||
+        totpCheck.step === null ||
+        (user.mfaLastUsedStep !== null && totpCheck.step <= user.mfaLastUsedStep)
+      ) {
+        this.recordFailedLogin(email);
+        throw new UnauthorizedException('Invalid or replayed MFA verification code');
       }
+      matchedTotpStep = totpCheck.step;
     }
+
+    this.failedLogins.delete(email);
 
     await this.prisma.user.update({
       where: { id: user.id },
-      data: { lastLoginAt: new Date() },
+      data: {
+        lastLoginAt: new Date(),
+        ...(matchedTotpStep !== null ? { mfaLastUsedStep: matchedTotpStep } : {}),
+      },
     });
 
-    const tokens = await this.issueSessionTokens(user.id, user.email, ipAddress, userAgent);
+    const tokens = await this.issueSessionTokens(
+      user.id,
+      user.email,
+      user.tokenVersion ?? 0,
+      ipAddress,
+      userAgent,
+    );
     const roles = user.userRoles.map((ur) => ur.role.code);
     const permissions = Array.from(
       new Set(
@@ -117,6 +160,7 @@ export class AuthService {
     return this.issueSessionTokens(
       existing.user.id,
       existing.user.email,
+      existing.user.tokenVersion ?? 0,
       ipAddress,
       userAgent,
     );
@@ -133,6 +177,12 @@ export class AuthService {
       await this.prisma.refreshToken.updateMany({
         where: { userId, revokedAt: null },
         data: { revokedAt: new Date() },
+      });
+    }
+    if (userId) {
+      await this.prisma.user.update({
+        where: { id: userId },
+        data: { tokenVersion: { increment: 1 } },
       });
     }
     return { loggedOut: true };
@@ -202,12 +252,13 @@ export class AuthService {
       throw new BadRequestException('Initialize MFA setup first');
     }
     const secret = this.crypto.decrypt(user.mfaSecretEncrypted);
-    if (!this.crypto.verifyTotpCode(secret, code)) {
+    const check = this.crypto.verifyTotpCodeWithStep(secret, code);
+    if (!check.valid || check.step === null) {
       throw new BadRequestException('Invalid verification code');
     }
     await this.prisma.user.update({
       where: { id: userId },
-      data: { mfaEnabled: true },
+      data: { mfaEnabled: true, mfaLastUsedStep: null },
     });
     return { mfaEnabled: true };
   }
@@ -218,12 +269,17 @@ export class AuthService {
       return { mfaEnabled: false };
     }
     const secret = this.crypto.decrypt(user.mfaSecretEncrypted);
-    if (!this.crypto.verifyTotpCode(secret, code)) {
+    const check = this.crypto.verifyTotpCodeWithStep(secret, code);
+    if (!check.valid || check.step === null) {
       throw new BadRequestException('Invalid verification code');
     }
     await this.prisma.user.update({
       where: { id: userId },
-      data: { mfaEnabled: false, mfaSecretEncrypted: null },
+      data: {
+        mfaEnabled: false,
+        mfaSecretEncrypted: null,
+        mfaLastUsedStep: null,
+      },
     });
     return { mfaEnabled: false };
   }
@@ -237,7 +293,11 @@ export class AuthService {
     const passwordHash = await bcrypt.hash(dto.newPassword, 12);
     await this.prisma.user.update({
       where: { id: userId },
-      data: { passwordHash },
+      data: {
+        passwordHash,
+        passwordChangedAt: new Date(),
+        tokenVersion: { increment: 1 },
+      },
     });
     await this.prisma.refreshToken.updateMany({
       where: { userId, revokedAt: null },
@@ -249,6 +309,7 @@ export class AuthService {
   private async issueSessionTokens(
     userId: string,
     email: string,
+    tokenVersion: number,
     ipAddress?: string,
     userAgent?: string,
   ) {
@@ -265,10 +326,10 @@ export class AuthService {
       }
     }
     const accessSecret = configuredSecret || devFallback;
-    const accessTtl = this.config.get<string>('JWT_ACCESS_TTL') || '1h';
+    const accessTtl = this.config.get<string>('JWT_ACCESS_TTL') || '15m';
 
     const accessToken = await this.jwt.signAsync(
-      { sub: userId, email },
+      { sub: userId, email, tv: tokenVersion },
       { secret: accessSecret, expiresIn: accessTtl as any },
     );
 

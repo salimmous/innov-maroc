@@ -1,4 +1,4 @@
-import { Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { Prisma } from '@prisma/client';
@@ -19,6 +19,7 @@ export type OutboxSubscriber = (event: {
 export class OutboxService {
   private readonly logger = new Logger(OutboxService.name);
   private readonly subscribers = new Map<string, OutboxSubscriber[]>();
+  private isDispatching = false;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -30,6 +31,20 @@ export class OutboxService {
     const existing = this.subscribers.get(eventType) || [];
     existing.push(handler);
     this.subscribers.set(eventType, existing);
+  }
+
+  private async runWithTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise<T>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`${label} timed out after ${timeoutMs}ms`)), timeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   private async dispatchNativeInProcess(ev: {
@@ -50,16 +65,41 @@ export class OutboxService {
         ? (ev.payloadJson as Record<string, unknown>)
         : {};
     for (const handler of handlers) {
-      await handler({
-        id: ev.id,
-        aggregateType: ev.aggregateType,
-        aggregateId: ev.aggregateId,
-        eventType: ev.eventType,
-        idempotencyKey: ev.idempotencyKey,
-        destination: ev.destination,
-        payload,
-      });
+      await this.runWithTimeout(
+        handler({
+          id: ev.id,
+          aggregateType: ev.aggregateType,
+          aggregateId: ev.aggregateId,
+          eventType: ev.eventType,
+          idempotencyKey: ev.idempotencyKey,
+          destination: ev.destination,
+          payload,
+        }),
+        15_000,
+        `Outbox subscriber (${ev.eventType})`,
+      );
     }
+  }
+
+  private validateOutboundUrl(baseUrl: string): URL {
+    let parsed: URL;
+    try {
+      parsed = new URL(baseUrl);
+    } catch {
+      throw new BadRequestException('Invalid OUTBOUND_WEBHOOK_BASE_URL');
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === '169.254.169.254' ||
+      host === 'metadata.google.internal' ||
+      host.startsWith('169.254.')
+    ) {
+      throw new BadRequestException('Blocked link-local/metadata host on OUTBOUND_WEBHOOK_BASE_URL');
+    }
+    if (process.env.NODE_ENV === 'production' && parsed.protocol !== 'https:') {
+      throw new BadRequestException('OUTBOUND_WEBHOOK_BASE_URL must use https:// in production');
+    }
+    return parsed;
   }
 
   /**
@@ -86,24 +126,42 @@ export class OutboxService {
       return { deduplicated: true, event: existing };
     }
 
-    const event = await db.outboxEvent.create({
-      data: {
-        aggregateType: opts.aggregateType,
-        aggregateId: opts.aggregateId,
-        eventType: opts.eventType,
-        idempotencyKey: opts.idempotencyKey,
-        destination: opts.destination || 'NATIVE_AUTOMATION',
-        payloadJson: opts.payload as any,
-        status: 'PENDING',
-        maxRetries: opts.maxRetries ?? 5,
-      },
-    });
-    return { deduplicated: false, event };
+    try {
+      const event = await db.outboxEvent.create({
+        data: {
+          aggregateType: opts.aggregateType,
+          aggregateId: opts.aggregateId,
+          eventType: opts.eventType,
+          idempotencyKey: opts.idempotencyKey,
+          destination: opts.destination || 'NATIVE_AUTOMATION',
+          payloadJson: opts.payload as any,
+          status: 'PENDING',
+          maxRetries: opts.maxRetries ?? 5,
+        },
+      });
+      return { deduplicated: false, event };
+    } catch (err: any) {
+      if (err?.code === 'P2002') {
+        const raced = await db.outboxEvent.findUnique({
+          where: { idempotencyKey: opts.idempotencyKey },
+        });
+        if (raced) {
+          return { deduplicated: true, event: raced };
+        }
+      }
+      throw err;
+    }
   }
 
   @Cron(CronExpression.EVERY_30_SECONDS)
   async scheduledDispatch() {
-    await this.dispatchPending(20);
+    if (this.isDispatching) return;
+    this.isDispatching = true;
+    try {
+      await this.dispatchPending(20);
+    } finally {
+      this.isDispatching = false;
+    }
   }
 
   async dispatchPending(limit = 20) {
@@ -113,28 +171,78 @@ export class OutboxService {
       this.config.get<string>('INBOUND_WEBHOOK_SECRET')?.trim() ||
       '';
 
-    // Recover events orphaned in PROCESSING if a worker process crashed >5 minutes ago
+    // Recover stale PROCESSING locks, moving poison pills at maxRetries directly to DEAD_LETTER
     const staleCutoff = new Date(Date.now() - 5 * 60 * 1000);
-    await this.prisma.outboxEvent.updateMany({
+    const staleRows = await this.prisma.outboxEvent.findMany({
       where: {
         status: 'PROCESSING',
         updatedAt: { lt: staleCutoff },
       },
-      data: {
-        status: 'FAILED',
-        nextAttemptAt: new Date(),
-        lastError: 'Recovered stale PROCESSING lock after worker interruption',
-      },
-    });
+      take: 50,
+    }).catch(() => [] as any[]);
+    if (staleRows.length > 0) {
+      for (const sRow of staleRows) {
+        const exhausted = sRow.retryCount >= sRow.maxRetries;
+        await this.prisma.outboxEvent.updateMany({
+          where: { id: sRow.id, status: 'PROCESSING' },
+          data: {
+            status: exhausted ? 'DEAD_LETTER' : 'FAILED',
+            nextAttemptAt: new Date(),
+            lastError: exhausted
+              ? 'Exhausted retries after stale PROCESSING lock recovery'
+              : 'Recovered stale PROCESSING lock after worker interruption',
+          },
+        });
+      }
+    } else {
+      await this.prisma.outboxEvent.updateMany({
+        where: { status: 'PROCESSING', updatedAt: { lt: staleCutoff } },
+        data: {
+          status: 'FAILED',
+          nextAttemptAt: new Date(),
+          lastError: 'Recovered stale PROCESSING lock after worker interruption',
+        },
+      });
+    }
 
-    const due = await this.prisma.outboxEvent.findMany({
-      where: {
-        status: { in: ['PENDING', 'FAILED'] },
-        nextAttemptAt: { lte: new Date() },
-      },
-      orderBy: { createdAt: 'asc' },
-      take: limit,
-    });
+    let due: any[] = [];
+    if (typeof this.prisma.$queryRaw === 'function') {
+      const now = new Date();
+      const rows = baseUrl
+        ? await this.prisma.$queryRaw<Array<{ id: string }>>`
+            SELECT id FROM "outbox_events"
+            WHERE "status" IN ('PENDING', 'FAILED') AND "next_attempt_at" <= ${now}
+            ORDER BY "created_at" ASC
+            LIMIT ${limit}
+            FOR UPDATE SKIP LOCKED
+          `
+        : await this.prisma.$queryRaw<Array<{ id: string }>>`
+            SELECT id FROM "outbox_events"
+            WHERE "status" IN ('PENDING', 'FAILED')
+              AND "next_attempt_at" <= ${now}
+              AND "destination" <> 'EXTERNAL_WEBHOOK'
+            ORDER BY "created_at" ASC
+            LIMIT ${limit}
+            FOR UPDATE SKIP LOCKED
+          `;
+      const ids = rows.map((r) => r.id);
+      if (ids.length > 0) {
+        due = await this.prisma.outboxEvent.findMany({
+          where: { id: { in: ids } },
+          orderBy: { createdAt: 'asc' },
+        });
+      }
+    } else {
+      due = await this.prisma.outboxEvent.findMany({
+        where: {
+          ...(baseUrl ? {} : { destination: { not: 'EXTERNAL_WEBHOOK' } }),
+          status: { in: ['PENDING', 'FAILED'] },
+          nextAttemptAt: { lte: new Date() },
+        },
+        orderBy: { createdAt: 'asc' },
+        take: limit,
+      });
+    }
 
     const summary = {
       checked: due.length,
@@ -147,13 +255,6 @@ export class OutboxService {
     for (const ev of due) {
       const isExternalWebhook = ev.destination === 'EXTERNAL_WEBHOOK';
       if (isExternalWebhook && !baseUrl) {
-        await this.prisma.outboxEvent.update({
-          where: { id: ev.id },
-          data: {
-            lastError:
-              'OUTBOUND_WEBHOOK_BASE_URL is not configured; external event retained durably in PENDING outbox',
-          },
-        });
         summary.deferredUnconfigured += 1;
         continue;
       }
@@ -171,6 +272,10 @@ export class OutboxService {
         if (!isExternalWebhook) {
           await this.dispatchNativeInProcess(ev);
         } else {
+          this.validateOutboundUrl(baseUrl!);
+          if (process.env.NODE_ENV === 'production' && !secret) {
+            throw new Error('OUTBOUND_WEBHOOK_SECRET is required in production');
+          }
           const targetUrl = `${baseUrl!.replace(/\/$/, '')}/${encodeURIComponent(
             ev.eventType.toLowerCase(),
           )}`;
@@ -246,6 +351,9 @@ export class OutboxService {
   async replayDeadLetter(id: string) {
     const ev = await this.prisma.outboxEvent.findUnique({ where: { id } });
     if (!ev) throw new NotFoundException('Outbox event not found');
+    if (ev.status === 'PROCESSING') {
+      throw new BadRequestException('Cannot replay an event currently PROCESSING');
+    }
     return this.prisma.outboxEvent.update({
       where: { id },
       data: {

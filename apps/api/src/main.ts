@@ -8,6 +8,9 @@ async function bootstrap(): Promise<void> {
   const logger = new Logger('Bootstrap');
   const app = await NestFactory.create(AppModule, { rawBody: true });
 
+  const httpAdapter = app.getHttpAdapter().getInstance() as { set?: (k: string, v: unknown) => void };
+  httpAdapter?.set?.('trust proxy', 1);
+
   app.use(helmet());
 
   const allowedOrigins = (process.env.CORS_ORIGINS || 'http://localhost:3000')

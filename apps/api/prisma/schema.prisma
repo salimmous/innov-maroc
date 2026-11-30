@@ -419,6 +419,7 @@ enum AutomationExecutionStatus {
   FAILED
   SKIPPED
   CANCELLED
+  REJECTED
   DEAD_LETTER
 }
 
@@ -464,6 +465,9 @@ model User {
   preferredLanguage   LanguageCode @default(FR) @map("preferred_language")
   mfaEnabled          Boolean   @default(false) @map("mfa_enabled")
   mfaSecretEncrypted  String?   @map("mfa_secret_encrypted")
+  mfaLastUsedStep     Int?      @map("mfa_last_used_step")
+  tokenVersion        Int       @default(0) @map("token_version")
+  passwordChangedAt   DateTime? @map("password_changed_at")
   isActive            Boolean   @default(true) @map("is_active")
   lastLoginAt         DateTime? @map("last_login_at")
   deletedAt           DateTime? @map("deleted_at")
@@ -496,6 +500,7 @@ model User {
   createdCampaigns    Campaign[]             @relation("CampaignCreator")
   createdWorkflows    AutomationWorkflow[]   @relation("WorkflowCreator")
   approvedAutoRuns    AutomationExecution[]  @relation("AutomationApprover")
+  rejectedAutoRuns    AutomationExecution[]  @relation("AutomationRejecter")
   triggeredAiRuns     AiAgentExecution[]     @relation("AiTriggerUser")
   approvedAiRuns      AiAgentExecution[]     @relation("AiRunApprover")
   updatedKnowledge    KnowledgeDocument[]    @relation("KnowledgeUpdater")
@@ -933,6 +938,9 @@ model Lead {
   @@index([companyId])
   @@index([contactId])
   @@index([interestedCategoryId])
+  @@index([customerId])
+  @@index([pipelineId, stageId])
+  @@index([mergedIntoId])
   @@index([nextFollowUpAt])
   @@index([createdAt])
   @@map("leads")
@@ -1044,6 +1052,7 @@ model Activity {
   @@index([customerId, occurredAt])
   @@index([leadId, occurredAt])
   @@index([contactId, occurredAt])
+  @@index([type, occurredAt])
   @@index([occurredAt])
   @@map("activities")
 }
@@ -1688,6 +1697,7 @@ model Certificate {
   document          Document?         @relation(fields: [documentId], references: [id], onDelete: SetNull)
 
   @@index([sessionId])
+  @@index([participantId])
   @@map("certificates")
 }
 
@@ -1852,6 +1862,10 @@ model Invoice {
   @@index([customerId, status])
   @@index([status, dueDate])
   @@index([quotationId])
+  @@index([parentInvoiceId])
+  @@index([relatedSessionId])
+  @@index([companyId])
+  @@index([invoiceType, status])
   @@index([assignedEmployeeId])
   @@index([deletedAt])
   @@map("invoices")
@@ -1896,6 +1910,10 @@ model Payment {
   reconciledAt       DateTime?                 @map("reconciled_at")
   reconciledById     String?                   @map("reconciled_by_id") @db.Uuid
   bankStatementRef   String?                   @map("bank_statement_ref")
+  refundedAmountMad  Decimal                   @default(0) @map("refunded_amount_mad") @db.Decimal(12, 2)
+  refundReason       String?                   @map("refund_reason")
+  refundedAt         DateTime?                 @map("refunded_at")
+  refundedById       String?                   @map("refunded_by_id") @db.Uuid
   notes              String                    @default("")
   createdAt          DateTime                  @default(now()) @map("created_at")
 
@@ -2024,12 +2042,15 @@ model CampaignRecipient {
 
   @@unique([campaignId, contactId])
   @@index([campaignId, status])
+  @@index([contactId])
+  @@index([email])
   @@map("campaign_recipients")
 }
 
 model SuppressionEntry {
   id               String   @id @default(uuid()) @db.Uuid
   email            String   @unique
+  emailHash        String?  @unique @map("email_hash")
   reason           String
   sourceCampaignId String?  @map("source_campaign_id") @db.Uuid
   createdAt        DateTime @default(now()) @map("created_at")
@@ -2056,33 +2077,62 @@ model AutomationWorkflow {
   createdAt        DateTime              @default(now()) @map("created_at")
   updatedAt        DateTime              @updatedAt @map("updated_at")
 
-  createdBy        User?                 @relation("WorkflowCreator", fields: [createdById], references: [id], onDelete: SetNull)
+  createdBy        User?                       @relation("WorkflowCreator", fields: [createdById], references: [id], onDelete: SetNull)
   executions       AutomationExecution[]
+  versions         AutomationWorkflowVersion[]
 
   @@index([triggerType, isActive])
   @@map("automation_workflows")
 }
 
-model AutomationExecution {
-  id                  String                    @id @default(uuid()) @db.Uuid
-  workflowId          String                    @map("workflow_id") @db.Uuid
-  idempotencyKey      String                    @unique @map("idempotency_key")
-  triggerPayloadJson  Json                      @default("{}") @map("trigger_payload_json")
-  stepLogsJson        Json                      @default("[]") @map("step_logs_json")
-  status              AutomationExecutionStatus @default(PENDING)
-  attemptCount        Int                       @default(0) @map("attempt_count")
-  errorMessage        String?                   @map("error_message")
-  approvedById        String?                   @map("approved_by_id") @db.Uuid
-  approvedAt          DateTime?                 @map("approved_at")
-  startedAt           DateTime?                 @map("started_at")
-  completedAt         DateTime?                 @map("completed_at")
-  createdAt           DateTime                  @default(now()) @map("created_at")
+model AutomationWorkflowVersion {
+  id             String             @id @default(uuid()) @db.Uuid
+  workflowId     String             @map("workflow_id") @db.Uuid
+  version        Int
+  definitionJson Json               @map("definition_json")
+  createdById    String?            @map("created_by_id") @db.Uuid
+  createdAt      DateTime           @default(now()) @map("created_at")
 
-  workflow            AutomationWorkflow        @relation(fields: [workflowId], references: [id], onDelete: Cascade)
-  approvedBy          User?                     @relation("AutomationApprover", fields: [approvedById], references: [id], onDelete: SetNull)
+  workflow       AutomationWorkflow @relation(fields: [workflowId], references: [id], onDelete: Cascade)
+
+  @@unique([workflowId, version])
+  @@index([workflowId, createdAt])
+  @@map("automation_workflow_versions")
+}
+
+model AutomationExecution {
+  id                     String                    @id @default(uuid()) @db.Uuid
+  workflowId             String                    @map("workflow_id") @db.Uuid
+  workflowVersion        Int?                      @map("workflow_version")
+  definitionSnapshotJson Json?                     @map("definition_snapshot_json")
+  idempotencyKey         String                    @unique @map("idempotency_key")
+  correlationId          String?                   @map("correlation_id")
+  executionDepth         Int                       @default(0) @map("execution_depth")
+  triggerPayloadJson     Json                      @default("{}") @map("trigger_payload_json")
+  stepLogsJson           Json                      @default("[]") @map("step_logs_json")
+  status                 AutomationExecutionStatus @default(PENDING)
+  attemptCount           Int                       @default(0) @map("attempt_count")
+  errorMessage           String?                   @map("error_message")
+  lockOwner              String?                   @map("lock_owner")
+  lockedUntil            DateTime?                 @map("locked_until")
+  approvedById           String?                   @map("approved_by_id") @db.Uuid
+  approvedAt             DateTime?                 @map("approved_at")
+  rejectedById           String?                   @map("rejected_by_id") @db.Uuid
+  rejectedAt             DateTime?                 @map("rejected_at")
+  rejectionReason        String?                   @map("rejection_reason")
+  startedAt              DateTime?                 @map("started_at")
+  completedAt            DateTime?                 @map("completed_at")
+  createdAt              DateTime                  @default(now()) @map("created_at")
+  updatedAt              DateTime                  @default(now()) @updatedAt @map("updated_at")
+
+  workflow               AutomationWorkflow        @relation(fields: [workflowId], references: [id], onDelete: Cascade)
+  approvedBy             User?                     @relation("AutomationApprover", fields: [approvedById], references: [id], onDelete: SetNull)
+  rejectedBy             User?                     @relation("AutomationRejecter", fields: [rejectedById], references: [id], onDelete: SetNull)
 
   @@index([workflowId, status])
   @@index([status, createdAt])
+  @@index([status, lockedUntil])
+  @@index([correlationId])
   @@map("automation_executions")
 }
 
@@ -2248,6 +2298,10 @@ model Document {
 
   @@index([category, deletedAt])
   @@index([customerId])
+  @@index([sessionId])
+  @@index([leadId])
+  @@index([quotationId])
+  @@index([invoiceId])
   @@index([sha256Hash])
   @@map("documents")
 }
@@ -2986,6 +3040,7 @@ model SupportTicket {
   @@index([customerId, status])
   @@index([status, priority, slaDueAt])
   @@index([assignedEmployeeId, status])
+  @@index([identityId])
   @@map("support_tickets")
 }
 
@@ -3158,6 +3213,7 @@ model DataPrivacyRequest {
   identityId               String?           @map("identity_id") @db.Uuid
   customerId               String?           @map("customer_id") @db.Uuid
   subjectEmail             String            @map("subject_email")
+  subjectHash              String?           @map("subject_hash")
   regulation               String            @default("MOROCCO_LAW_09_08")
   reason                   String            @default("")
   status                   String            @default("PENDING_REVIEW")
@@ -3172,6 +3228,7 @@ model DataPrivacyRequest {
 
   @@index([status, createdAt])
   @@index([subjectEmail])
+  @@index([subjectHash])
   @@map("data_privacy_requests")
 }
 
@@ -3346,4 +3403,12 @@ model OutboxEvent {
   @@index([destination, status])
   @@index([eventType, createdAt])
   @@map("outbox_events")
+}
+
+model DocumentCounter {
+  prefix       String   @id
+  currentValue Int      @default(0) @map("current_value")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  @@map("document_counters")
 }

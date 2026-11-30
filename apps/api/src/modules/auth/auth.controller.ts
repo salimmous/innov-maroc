@@ -6,6 +6,7 @@ import { AuthService } from './auth.service';
 import {
   ChangePasswordDto,
   LoginDto,
+  LogoutDto,
   RefreshTokenDto,
   VerifyMfaDto,
 } from './dto/auth.dto';
@@ -35,6 +36,7 @@ export class AuthController {
   }
 
   @Public()
+  @Throttle({ default: { limit: 30, ttl: 60000 } })
   @Post('refresh')
   @ApiOperation({ summary: 'Rotate refresh token and issue new access token' })
   refresh(@Body() dto: RefreshTokenDto, @Req() req: Request) {
@@ -47,9 +49,9 @@ export class AuthController {
 
   @ApiBearerAuth()
   @Post('logout')
-  @ApiOperation({ summary: 'Revoke active refresh session' })
+  @ApiOperation({ summary: 'Revoke active refresh session and invalidate access tokens' })
   logout(
-    @Body() body: { refreshToken?: string },
+    @Body() body: LogoutDto,
     @CurrentUser() user: AuthenticatedUser,
   ) {
     return this.authService.logout(body?.refreshToken, user.id);
@@ -63,6 +65,7 @@ export class AuthController {
   }
 
   @ApiBearerAuth()
+  @Throttle({ default: { limit: 10, ttl: 60000 } })
   @Post('mfa/setup')
   @ApiOperation({ summary: 'Generate TOTP MFA secret and otpauth URI' })
   setupMfa(@CurrentUser() user: AuthenticatedUser) {
@@ -70,6 +73,7 @@ export class AuthController {
   }
 
   @ApiBearerAuth()
+  @Throttle({ default: { limit: 10, ttl: 60000 } })
   @Post('mfa/enable')
   @ApiOperation({ summary: 'Verify TOTP code and enable MFA on account' })
   enableMfa(@CurrentUser() user: AuthenticatedUser, @Body() dto: VerifyMfaDto) {
@@ -77,6 +81,7 @@ export class AuthController {
   }
 
   @ApiBearerAuth()
+  @Throttle({ default: { limit: 10, ttl: 60000 } })
   @Post('mfa/disable')
   @ApiOperation({ summary: 'Verify TOTP code and disable MFA on account' })
   disableMfa(@CurrentUser() user: AuthenticatedUser, @Body() dto: VerifyMfaDto) {
@@ -84,8 +89,9 @@ export class AuthController {
   }
 
   @ApiBearerAuth()
+  @Throttle({ default: { limit: 10, ttl: 60000 } })
   @Post('password/change')
-  @ApiOperation({ summary: 'Change user password and revoke prior refresh tokens' })
+  @ApiOperation({ summary: 'Change user password and revoke prior sessions' })
   changePassword(
     @CurrentUser() user: AuthenticatedUser,
     @Body() dto: ChangePasswordDto,

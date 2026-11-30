@@ -48,6 +48,27 @@ import {
   FollowUpService,
 } from '../lifecycle/lifecycle.module';
 import { RealtimeGateway } from '../realtime/realtime.module';
+import {
+  AddWhatsappNoteDto,
+  ApproveEmailDraftDto,
+  ComposeOutlookDto,
+  CreateWhatsappTemplateDto,
+  IngestOutlookDto,
+  IngestWhatsappDto,
+  RegisterMailboxDto,
+  RegisterWhatsappAccountDto,
+  SendWhatsappDto,
+  TakeoverWhatsappDto,
+  UpdateOutlookThreadDto,
+  UpdateWhatsappConversationDto,
+  WhatsappReceiptDto,
+} from './dto/communications.dto';
+
+const ALLOWED_SAFE_HTML_TAGS = new Set([
+  'p', 'br', 'b', 'strong', 'i', 'em', 'u', 'ul', 'ol', 'li', 'a',
+  'blockquote', 'pre', 'code', 'div', 'span', 'h1', 'h2', 'h3', 'h4',
+  'h5', 'h6', 'table', 'thead', 'tbody', 'tr', 'td', 'th', 'hr',
+]);
 
 @Injectable()
 export class CommunicationsService {
@@ -174,11 +195,51 @@ export class CommunicationsService {
     }
   }
 
+  private canAccessAllMailboxes(user?: AuthenticatedUser): boolean {
+    if (!user) return true;
+    return (
+      user.roles.includes('SUPER_ADMIN') ||
+      user.roles.includes('COMPANY_OWNER') ||
+      user.permissions.includes('settings:manage')
+    );
+  }
+
+  private assertMailboxAccess(
+    mailbox: { mailboxType?: string | null; userId?: string | null },
+    user?: AuthenticatedUser,
+  ): void {
+    if (!user || this.canAccessAllMailboxes(user)) return;
+    if (mailbox.mailboxType === 'EMPLOYEE' && mailbox.userId && mailbox.userId !== user.id) {
+      throw new ForbiddenException('Access restricted to the assigned employee mailbox owner');
+    }
+  }
+
   private sanitizeHtml(raw: string): string {
-    return raw
-      .replace(/<script[\s\S]*?>[\s\S]*?<\/script>/gi, '')
-      .replace(/\son\w+="[^"]*"/gi, '')
-      .replace(/javascript:/gi, '');
+    if (!raw) return '';
+    // Strip executable blocks first including nested/malformed script, style, svg, iframe, object
+    let cleaned = raw
+      .replace(/<\s*(script|style|iframe|object|embed|applet|form|svg|math|meta|link|base)[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi, '')
+      .replace(/<\s*(script|style|iframe|object|embed|applet|form|svg|math|meta|link|base)[^>]*\/?>/gi, '');
+
+    // Keep only allowlisted formatting tags and sanitize hrefs; strip all event handlers and other attributes
+    cleaned = cleaned.replace(/<\/?([a-zA-Z0-9-]+)([^>]*)>/g, (match, rawTag: string, attrs: string) => {
+      const tag = rawTag.toLowerCase();
+      if (!ALLOWED_SAFE_HTML_TAGS.has(tag)) {
+        return '';
+      }
+      if (match.startsWith('</')) {
+        return `</${tag}>`;
+      }
+      if (tag === 'a') {
+        const hrefMatch = attrs.match(/href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i);
+        const href = (hrefMatch?.[1] || hrefMatch?.[2] || hrefMatch?.[3] || '').trim();
+        const safeHref = /^(https?:|mailto:|tel:)/i.test(href) ? href.replace(/"/g, '&quot;') : '#';
+        return `<a href="${safeHref}" rel="noopener noreferrer" target="_blank">`;
+      }
+      return tag === 'br' || tag === 'hr' ? `<${tag}>` : `<${tag}>`;
+    });
+
+    return cleaned.trim();
   }
 
   private stripReplyPrefix(subject: string): string {
@@ -204,15 +265,33 @@ export class CommunicationsService {
     });
   }
 
-  async getUnifiedInboxSummary(filters?: {
-    mailboxId?: string;
-    folder?: string;
-    assignedEmployeeId?: string;
-    whatsappAccountId?: string;
-  }) {
+  async getUnifiedInboxSummary(
+    filters?: {
+      mailboxId?: string;
+      folder?: string;
+      assignedEmployeeId?: string;
+      whatsappAccountId?: string;
+    },
+    user?: AuthenticatedUser,
+  ) {
+    const fullAccess = this.canAccessAllMailboxes(user);
+    const mailboxAccessFilter =
+      !fullAccess && user
+        ? { OR: [{ mailboxType: { not: 'EMPLOYEE' } }, { userId: user.id }, { userId: null }] }
+        : {};
+    const threadAccessFilter =
+      !fullAccess && user
+        ? {
+            emailAccount: {
+              OR: [{ mailboxType: { not: 'EMPLOYEE' } }, { userId: user.id }, { userId: null }],
+            },
+          }
+        : {};
+
     const [emailAccounts, whatsappAccounts, outlookThreads, waConversations, unifiedThreads] =
       await Promise.all([
         this.prisma.emailAccount.findMany({
+          where: mailboxAccessFilter,
           select: {
             id: true,
             emailAddress: true,
@@ -245,6 +324,7 @@ export class CommunicationsService {
         }),
         this.prisma.emailThread.findMany({
           where: {
+            ...threadAccessFilter,
             ...(filters?.mailboxId ? { emailAccountId: filters.mailboxId } : {}),
             ...(filters?.folder ? { folder: filters.folder } : {}),
             ...(filters?.assignedEmployeeId
@@ -301,8 +381,13 @@ export class CommunicationsService {
 
   // --- Outlook Multi-Mailbox Architecture (Microsoft Graph) ---
 
-  async listOutlookMailboxes() {
+  async listOutlookMailboxes(user?: AuthenticatedUser) {
+    const fullAccess = this.canAccessAllMailboxes(user);
     return this.prisma.emailAccount.findMany({
+      where:
+        !fullAccess && user
+          ? { OR: [{ mailboxType: { not: 'EMPLOYEE' } }, { userId: user.id }, { userId: null }] }
+          : undefined,
       select: {
         id: true,
         emailAddress: true,
@@ -370,9 +455,14 @@ export class CommunicationsService {
       categories?: string[];
       assignedEmployeeId?: string | null;
     },
+    user?: AuthenticatedUser,
   ) {
-    const thread = await this.prisma.emailThread.findUnique({ where: { id: threadId } });
+    const thread = await this.prisma.emailThread.findUnique({
+      where: { id: threadId },
+      include: { emailAccount: { select: { mailboxType: true, userId: true } } },
+    });
     if (!thread) throw new NotFoundException('Outlook thread not found');
+    this.assertMailboxAccess(thread.emailAccount, user);
     return this.prisma.emailThread.update({
       where: { id: threadId },
       data: {
@@ -414,6 +504,7 @@ export class CommunicationsService {
         mailboxType: 'SHARED',
       });
     }
+    this.assertMailboxAccess(mailbox, user);
 
     const hasOffer = this.ai.containsCommercialCommitment(input.bodyText || '');
     const canApproveOffer =
@@ -433,7 +524,7 @@ export class CommunicationsService {
       isMarketingOnly: false,
     });
 
-    let thread = input.threadId
+    const existingThread = input.threadId
       ? await this.prisma.emailThread.findUnique({ where: { id: input.threadId } })
       : null;
 
@@ -462,57 +553,59 @@ export class CommunicationsService {
       });
     }
 
-    if (!thread) {
-      thread = await this.prisma.emailThread.create({
-        data: {
-          emailAccountId: mailbox.id,
-          graphConversationId: `outbound-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`,
-          subject: input.subject.trim(),
-          snippet: bodyFinal.slice(0, 180),
-          folder: graphConnected ? 'SENT' : 'DRAFTS',
-          lifecycleStatus: graphConnected
-            ? EmailLifecycleStatus.SENT
-            : EmailLifecycleStatus.AI_DRAFT_READY,
-          assignedEmployeeId: user.id,
-          contactId: resolvedIdentity.contact?.id || null,
-          customerId: resolvedIdentity.customerId,
-          isAnswered: graphConnected,
-        },
-      });
-    } else {
-      thread = await this.prisma.emailThread.update({
-        where: { id: thread.id },
-        data: {
-          snippet: bodyFinal.slice(0, 180),
-          folder: graphConnected ? 'SENT' : thread.folder,
-          lifecycleStatus: graphConnected
-            ? EmailLifecycleStatus.WAITING_FOR_CUSTOMER
-            : EmailLifecycleStatus.APPROVED,
-          isAnswered: graphConnected,
-          lastMessageAt: new Date(),
-        },
-      });
-    }
+    const { thread, message } = await this.prisma.$transaction(async (tx) => {
+      const savedThread = !existingThread
+        ? await tx.emailThread.create({
+            data: {
+              emailAccountId: mailbox.id,
+              graphConversationId: `outbound-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`,
+              subject: input.subject.trim(),
+              snippet: bodyFinal.slice(0, 180),
+              folder: graphConnected ? 'SENT' : 'DRAFTS',
+              lifecycleStatus: graphConnected
+                ? EmailLifecycleStatus.SENT
+                : EmailLifecycleStatus.AI_DRAFT_READY,
+              assignedEmployeeId: user.id,
+              contactId: resolvedIdentity.contact?.id || null,
+              customerId: resolvedIdentity.customerId,
+              isAnswered: graphConnected,
+            },
+          })
+        : await tx.emailThread.update({
+            where: { id: existingThread.id },
+            data: {
+              snippet: bodyFinal.slice(0, 180),
+              folder: graphConnected ? 'SENT' : existingThread.folder,
+              lifecycleStatus: graphConnected
+                ? EmailLifecycleStatus.WAITING_FOR_CUSTOMER
+                : EmailLifecycleStatus.APPROVED,
+              isAnswered: graphConnected,
+              lastMessageAt: new Date(),
+            },
+          });
 
-    const message = await this.prisma.emailMessage.create({
-      data: {
-        threadId: thread.id,
-        direction: graphConnected ? MessageDirection.OUTBOUND : MessageDirection.DRAFT,
-        folder: graphConnected ? 'SENT' : 'DRAFTS',
-        fromEmail: mailbox.emailAddress,
-        fromName: mailbox.displayName,
-        toRecipientsJson: [toEmail],
-        ccRecipientsJson: input.ccEmails || [],
-        subject: input.subject.trim(),
-        bodyText: bodyFinal,
-        isRead: true,
-        isDraft: !graphConnected,
-        containsOffer: hasOffer,
-        approvalStatus: input.saveAsDraft ? ApprovalStatus.PENDING_APPROVAL : ApprovalStatus.APPROVED,
-        approvedById: input.saveAsDraft ? null : user.id,
-        approvedAt: input.saveAsDraft ? null : new Date(),
-        sentAt: graphConnected ? new Date() : null,
-      },
+      const savedMessage = await tx.emailMessage.create({
+        data: {
+          threadId: savedThread.id,
+          direction: graphConnected ? MessageDirection.OUTBOUND : MessageDirection.DRAFT,
+          folder: graphConnected ? 'SENT' : 'DRAFTS',
+          fromEmail: mailbox.emailAddress,
+          fromName: mailbox.displayName,
+          toRecipientsJson: [toEmail],
+          ccRecipientsJson: input.ccEmails || [],
+          subject: input.subject.trim(),
+          bodyText: bodyFinal,
+          isRead: true,
+          isDraft: !graphConnected,
+          containsOffer: hasOffer,
+          approvalStatus: input.saveAsDraft ? ApprovalStatus.PENDING_APPROVAL : ApprovalStatus.APPROVED,
+          approvedById: input.saveAsDraft ? null : user.id,
+          approvedAt: input.saveAsDraft ? null : new Date(),
+          sentAt: graphConnected ? new Date() : null,
+        },
+      });
+
+      return { thread: savedThread, message: savedMessage };
     });
 
     return {
@@ -527,9 +620,10 @@ export class CommunicationsService {
     };
   }
 
-  async syncMailboxDelta(mailboxId: string) {
+  async syncMailboxDelta(mailboxId: string, user?: AuthenticatedUser) {
     const mailbox = await this.prisma.emailAccount.findUnique({ where: { id: mailboxId } });
     if (!mailbox) throw new NotFoundException('Mailbox not found');
+    this.assertMailboxAccess(mailbox, user);
 
     if (!mailbox.encryptedAccessToken) {
       return {
@@ -563,6 +657,39 @@ export class CommunicationsService {
       throw new BadRequestException(`Microsoft Graph delta sync failed (${resp.status})`);
     }
 
+    const rawMessages = Array.isArray(deltaJson?.value) ? deltaJson.value : [];
+    let ingestedCount = 0;
+    let skippedCount = 0;
+    for (const item of rawMessages) {
+      const graphMessageId = item?.id ? String(item.id) : '';
+      const fromAddress = item?.from?.emailAddress?.address
+        ? String(item.from.emailAddress.address).trim().toLowerCase()
+        : '';
+      if (!graphMessageId || !fromAddress || fromAddress === mailbox.emailAddress.toLowerCase()) {
+        skippedCount++;
+        continue;
+      }
+      const isHtml = String(item?.body?.contentType || '').toLowerCase() === 'html';
+      const bodyRaw = String(item?.body?.content || item?.bodyPreview || '');
+      const bodyText = isHtml
+        ? String(item?.bodyPreview || bodyRaw.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim())
+        : bodyRaw;
+      const res = await this.ingestInboundOutlookEmail({
+        mailboxEmail: mailbox.emailAddress,
+        graphMessageId,
+        graphConversationId: item?.conversationId ? String(item.conversationId) : undefined,
+        fromEmail: fromAddress,
+        fromName: item?.from?.emailAddress?.name ? String(item.from.emailAddress.name) : undefined,
+        subject: String(item?.subject || '(Sans objet)'),
+        bodyText,
+        bodyHtml: isHtml ? bodyRaw : undefined,
+      }).catch((err) => {
+        this.logger.warn(`Delta ingest skipped for message ${graphMessageId}: ${(err as Error).message}`);
+        return null;
+      });
+      if (res && !res.deduplicated) ingestedCount++;
+    }
+
     const newDeltaLink = deltaJson?.['@odata.deltaLink'] || deltaJson?.['@odata.nextLink'] || mailbox.deltaLink;
     const updated = await this.prisma.emailAccount.update({
       where: { id: mailbox.id },
@@ -577,7 +704,9 @@ export class CommunicationsService {
       mailboxId: updated.id,
       emailAddress: updated.emailAddress,
       synced: true,
-      fetchedCount: Array.isArray(deltaJson?.value) ? deltaJson.value.length : 0,
+      fetchedCount: rawMessages.length,
+      ingestedCount,
+      skippedCount,
       connectionState: updated.connectionState,
       lastSyncedAt: updated.lastSyncedAt,
     };
@@ -971,13 +1100,19 @@ export class CommunicationsService {
         customerId,
         opportunityId: openOpportunity?.id || null,
       },
+      { trustedSystem: true, correlationId: input.graphMessageId },
     );
 
-    this.realtime.broadcastEvent('comms:email_received', {
-      threadId: thread.id,
-      subject: thread.subject,
-      fromEmail: senderEmail,
-    });
+    this.realtime.broadcastEvent(
+      'comms:email_received',
+      {
+        threadId: thread.id,
+        subject: thread.subject,
+        fromEmail: senderEmail,
+      },
+      undefined,
+      ['communications:read'],
+    );
 
     return {
       deduplicated: false,
@@ -1008,6 +1143,7 @@ export class CommunicationsService {
     if (!draft || !draft.isDraft) {
       throw new NotFoundException('Draft email not found');
     }
+    this.assertMailboxAccess(draft.thread.emailAccount, user);
 
     const finalBody = editedBodyText !== undefined ? editedBodyText : draft.bodyText;
     const hasOffer = this.ai.containsCommercialCommitment(finalBody);
@@ -1044,41 +1180,58 @@ export class CommunicationsService {
       }
     }
 
-    const updated = await this.prisma.emailMessage.update({
-      where: { id: draft.id },
-      data: {
-        bodyText: finalBody,
-        containsOffer: hasOffer,
-        approvalStatus: ApprovalStatus.APPROVED,
-        approvedById: user.id,
-        approvedAt: new Date(),
-        isDraft: !graphConnected,
-        direction: graphConnected ? MessageDirection.OUTBOUND : MessageDirection.DRAFT,
-        sentAt: graphConnected ? new Date() : null,
-      },
-    });
-
     const nextLifecycle: EmailLifecycleStatus = graphConnected
       ? EmailLifecycleStatus.WAITING_FOR_CUSTOMER
       : EmailLifecycleStatus.APPROVED;
 
-    await this.prisma.emailThread.update({
-      where: { id: draft.threadId },
-      data: {
-        lifecycleStatus: nextLifecycle,
-        isAnswered: graphConnected,
-        unreadCount: graphConnected ? 0 : draft.thread.unreadCount,
-      },
-    });
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const claimed = await tx.emailMessage.updateMany({
+        where: { id: draft.id, isDraft: true },
+        data: {
+          bodyText: finalBody,
+          containsOffer: hasOffer,
+          approvalStatus: ApprovalStatus.APPROVED,
+          approvedById: user.id,
+          approvedAt: new Date(),
+          isDraft: !graphConnected,
+          direction: graphConnected ? MessageDirection.OUTBOUND : MessageDirection.DRAFT,
+          sentAt: graphConnected ? new Date() : null,
+        },
+      });
+      if (claimed.count === 0) {
+        throw new BadRequestException('Draft was already approved or sent');
+      }
 
-    await this.prisma.communicationThread.updateMany({
-      where: { emailThreadId: draft.threadId },
-      data: {
-        status: nextLifecycle,
-        emailLifecycleStatus: nextLifecycle,
-        isAnswered: graphConnected,
-        firstRespondedAt: new Date(),
-      },
+      await tx.emailThread.update({
+        where: { id: draft.threadId },
+        data: {
+          lifecycleStatus: nextLifecycle,
+          isAnswered: graphConnected,
+          unreadCount: graphConnected ? 0 : draft.thread.unreadCount,
+        },
+      });
+
+      await tx.communicationThread.updateMany({
+        where: { emailThreadId: draft.threadId },
+        data: {
+          status: nextLifecycle,
+          emailLifecycleStatus: nextLifecycle,
+          isAnswered: graphConnected,
+          firstRespondedAt: new Date(),
+        },
+      });
+
+      await tx.auditLog.create({
+        data: {
+          actorUserId: user.id,
+          action: 'EMAIL_DRAFT_APPROVED',
+          entityType: 'EmailMessage',
+          entityId: draft.id,
+          afterJson: { graphConnected, lifecycleStatus: nextLifecycle, containsOffer: hasOffer } as any,
+        },
+      });
+
+      return tx.emailMessage.findUniqueOrThrow({ where: { id: draft.id } });
     });
 
     return {
@@ -1384,12 +1537,18 @@ export class CommunicationsService {
         leadId: lead?.id,
         customerId,
       },
+      { trustedSystem: true, correlationId: input.waMessageId },
     );
 
-    this.realtime.broadcastEvent('comms:whatsapp_received', {
-      conversationId: conversation.id,
-      waPhone: normalizedPhone,
-    });
+    this.realtime.broadcastEvent(
+      'comms:whatsapp_received',
+      {
+        conversationId: conversation.id,
+        waPhone: normalizedPhone,
+      },
+      undefined,
+      ['communications:read'],
+    );
 
     return {
       deduplicated: false,
@@ -1498,27 +1657,31 @@ export class CommunicationsService {
       );
     }
 
-    const msg = await this.prisma.whatsappMessage.create({
-      data: {
-        conversationId: convo.id,
-        waMessageId: waJson?.messages?.[0]?.id ? String(waJson.messages[0].id) : null,
-        direction: MessageDirection.OUTBOUND,
-        messageType: body.templateName ? 'TEMPLATE' : 'TEXT',
-        templateName: body.templateName || null,
-        content: body.content,
-        deliveryStatus: WhatsappDeliveryStatus.SENT,
-        approvalStatus: ApprovalStatus.APPROVED,
-        sentAt: new Date(),
-      },
-    });
+    const msg = await this.prisma.$transaction(async (tx) => {
+      const created = await tx.whatsappMessage.create({
+        data: {
+          conversationId: convo.id,
+          waMessageId: waJson?.messages?.[0]?.id ? String(waJson.messages[0].id) : null,
+          direction: MessageDirection.OUTBOUND,
+          messageType: body.templateName ? 'TEMPLATE' : 'TEXT',
+          templateName: body.templateName || null,
+          content: body.content,
+          deliveryStatus: WhatsappDeliveryStatus.SENT,
+          approvalStatus: ApprovalStatus.APPROVED,
+          sentAt: new Date(),
+        },
+      });
 
-    await this.prisma.whatsappConversation.update({
-      where: { id: convo.id },
-      data: {
-        state: WhatsappConversationState.WAITING_FOR_CUSTOMER,
-        unreadCount: 0,
-        lastMessageAt: new Date(),
-      },
+      await tx.whatsappConversation.update({
+        where: { id: convo.id },
+        data: {
+          state: WhatsappConversationState.WAITING_FOR_CUSTOMER,
+          unreadCount: 0,
+          lastMessageAt: new Date(),
+        },
+      });
+
+      return created;
     });
 
     return msg;
@@ -1715,67 +1878,90 @@ export class CommunicationsService {
 @UseGuards(JwtAuthGuard, PermissionsGuard)
 @Controller('communications')
 export class CommunicationsController {
-  constructor(private readonly commsService: CommunicationsService) {}
+  constructor(
+    private readonly commsService: CommunicationsService,
+    private readonly prisma: PrismaService,
+  ) {}
 
   @Get('inbox')
   @RequirePermissions('communications:read')
   @ApiOperation({ summary: 'Unified Inbox with mailbox, folder, WABA number, and employee filters' })
   inbox(
+    @CurrentUser() user: AuthenticatedUser,
     @Query('mailboxId') mailboxId?: string,
     @Query('folder') folder?: string,
     @Query('assignedEmployeeId') assignedEmployeeId?: string,
     @Query('whatsappAccountId') whatsappAccountId?: string,
   ) {
-    return this.commsService.getUnifiedInboxSummary({
-      mailboxId,
-      folder,
-      assignedEmployeeId,
-      whatsappAccountId,
-    });
+    return this.commsService.getUnifiedInboxSummary(
+      {
+        mailboxId,
+        folder,
+        assignedEmployeeId,
+        whatsappAccountId,
+      },
+      user,
+    );
   }
 
   @Get('outlook/mailboxes')
   @RequirePermissions('communications:read')
-  listMailboxes() {
-    return this.commsService.listOutlookMailboxes();
+  listMailboxes(@CurrentUser() user: AuthenticatedUser) {
+    return this.commsService.listOutlookMailboxes(user);
   }
 
   @Post('outlook/mailboxes')
   @RequirePermissions('settings:manage')
-  registerMailbox(@Body() body: Record<string, any>) {
-    return this.commsService.registerOutlookMailbox(body as any);
+  registerMailbox(@Body() body: RegisterMailboxDto) {
+    return this.commsService.registerOutlookMailbox(body);
   }
 
   @Post('outlook/mailboxes/:id/sync-delta')
   @RequirePermissions('communications:send')
-  syncMailbox(@Param('id') id: string) {
-    return this.commsService.syncMailboxDelta(id);
+  syncMailbox(@Param('id') id: string, @CurrentUser() user: AuthenticatedUser) {
+    return this.commsService.syncMailboxDelta(id, user);
   }
 
   @Post('outlook/compose')
   @RequirePermissions('communications:send')
-  composeEmail(@Body() body: Record<string, any>, @CurrentUser() user: AuthenticatedUser) {
-    return this.commsService.composeOrReplyOutlookEmail(body as any, user);
+  composeEmail(@Body() body: ComposeOutlookDto, @CurrentUser() user: AuthenticatedUser) {
+    return this.commsService.composeOrReplyOutlookEmail(body, user);
   }
 
   @Patch('outlook/threads/:id')
   @RequirePermissions('communications:send')
-  updateOutlookThread(@Param('id') id: string, @Body() body: Record<string, any>) {
-    return this.commsService.updateOutlookThreadMetadata(id, body as any);
+  updateOutlookThread(
+    @Param('id') id: string,
+    @Body() body: UpdateOutlookThreadDto,
+    @CurrentUser() user: AuthenticatedUser,
+  ) {
+    return this.commsService.updateOutlookThreadMetadata(id, body, user);
   }
 
   @Post('outlook/ingest')
   @RequirePermissions('communications:send')
   @ApiOperation({ summary: 'Process inbound Outlook email through unified identity, AI lifecycle & follow-up engine' })
-  ingestEmail(@Body() body: Record<string, any>) {
-    return this.commsService.ingestInboundOutlookEmail(body as any);
+  async ingestEmail(@Body() body: IngestOutlookDto, @CurrentUser() user: AuthenticatedUser) {
+    const result = await this.commsService.ingestInboundOutlookEmail(body);
+    await this.prisma.auditLog
+      .create({
+        data: {
+          actorUserId: user.id,
+          action: 'MANUAL_OUTLOOK_INGEST',
+          entityType: 'EmailMessage',
+          entityId: result.inboundMessageId,
+          afterJson: { graphMessageId: body.graphMessageId, fromEmail: body.fromEmail } as any,
+        },
+      })
+      .catch(() => null);
+    return result;
   }
 
   @Post('outlook/drafts/:id/approve')
   @RequirePermissions('communications:send')
   approveEmailDraft(
     @Param('id') id: string,
-    @Body() body: { bodyText?: string },
+    @Body() body: ApproveEmailDraftDto,
     @CurrentUser() user: AuthenticatedUser,
   ) {
     return this.commsService.approveAndSendEmailDraft(id, body?.bodyText, user);
@@ -1789,28 +1975,40 @@ export class CommunicationsController {
 
   @Post('whatsapp/accounts')
   @RequirePermissions('settings:manage')
-  registerWaAccount(@Body() body: Record<string, any>) {
-    return this.commsService.registerWhatsAppAccount(body as any);
+  registerWaAccount(@Body() body: RegisterWhatsappAccountDto) {
+    return this.commsService.registerWhatsAppAccount(body);
   }
 
   @Post('whatsapp/templates')
   @RequirePermissions('communications:send')
-  createWaTemplate(@Body() body: Record<string, any>) {
-    return this.commsService.createWhatsAppTemplate(body as any);
+  createWaTemplate(@Body() body: CreateWhatsappTemplateDto) {
+    return this.commsService.createWhatsAppTemplate(body);
   }
 
   @Post('whatsapp/ingest')
   @RequirePermissions('communications:send')
   @ApiOperation({ summary: 'Process inbound WhatsApp message with Customer 360 context & multilingual FR/AR/Darija/EN AI' })
-  ingestWhatsApp(@Body() body: Record<string, any>) {
-    return this.commsService.ingestInboundWhatsAppMessage(body as any);
+  async ingestWhatsApp(@Body() body: IngestWhatsappDto, @CurrentUser() user: AuthenticatedUser) {
+    const result = await this.commsService.ingestInboundWhatsAppMessage(body);
+    await this.prisma.auditLog
+      .create({
+        data: {
+          actorUserId: user.id,
+          action: 'MANUAL_WHATSAPP_INGEST',
+          entityType: 'WhatsappMessage',
+          entityId: result.inboundMessageId || null,
+          afterJson: { waMessageId: body.waMessageId, waPhone: body.waPhone } as any,
+        },
+      })
+      .catch(() => null);
+    return result;
   }
 
   @Post('whatsapp/conversations/:id/send')
   @RequirePermissions('communications:send')
   sendWhatsApp(
     @Param('id') id: string,
-    @Body() body: { content: string; templateName?: string },
+    @Body() body: SendWhatsappDto,
     @CurrentUser() user: AuthenticatedUser,
   ) {
     return this.commsService.sendOrQueueWhatsAppReply(id, body, user);
@@ -1820,7 +2018,7 @@ export class CommunicationsController {
   @RequirePermissions('communications:send')
   takeoverWhatsApp(
     @Param('id') id: string,
-    @Body() body: { active: boolean },
+    @Body() body: TakeoverWhatsappDto,
     @CurrentUser() user: AuthenticatedUser,
   ) {
     return this.commsService.toggleWhatsAppHumanTakeover(id, Boolean(body?.active), user);
@@ -1830,15 +2028,15 @@ export class CommunicationsController {
   @RequirePermissions('communications:send')
   addWhatsAppNote(
     @Param('id') id: string,
-    @Body() body: { content: string },
+    @Body() body: AddWhatsappNoteDto,
     @CurrentUser() user: AuthenticatedUser,
   ) {
-    return this.commsService.addWhatsAppInternalNote(id, body?.content, user.id);
+    return this.commsService.addWhatsAppInternalNote(id, body.content, user.id);
   }
 
   @Post('whatsapp/receipts')
   @RequirePermissions('communications:send')
-  updateWaReceipt(@Body() body: { waMessageId: string; status: 'SENT' | 'DELIVERED' | 'READ' | 'FAILED' }) {
+  updateWaReceipt(@Body() body: WhatsappReceiptDto) {
     return this.commsService.updateWhatsAppDeliveryReceipt(body);
   }
 
@@ -1846,7 +2044,7 @@ export class CommunicationsController {
   @RequirePermissions('communications:send')
   updateConversation(
     @Param('id') id: string,
-    @Body() body: { state?: WhatsappConversationState; assignedToId?: string },
+    @Body() body: UpdateWhatsappConversationDto,
   ) {
     return this.commsService.updateWhatsAppState(id, body);
   }

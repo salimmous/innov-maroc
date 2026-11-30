@@ -1,8 +1,10 @@
 import {
+  BadRequestException,
   Global,
   Injectable,
   Logger,
   Module,
+  NotFoundException,
   OnModuleDestroy,
   OnModuleInit,
 } from '@nestjs/common';
@@ -17,6 +19,8 @@ export { OutboxService };
 
 export type JobHandler = (payload: Record<string, unknown>) => Promise<void>;
 
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 @Injectable()
 export class JobsService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(JobsService.name);
@@ -26,6 +30,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
   private readonly workerConnections: IORedis[] = [];
   private redisConnection: IORedis | null = null;
   private bullActive = false;
+  private isPollingJobs = false;
 
   constructor(
     private readonly config: ConfigService,
@@ -98,12 +103,23 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
         queueName,
         async (job) => {
           const jobRef = String(job.id || '');
+          const dataObj = (job.data as Record<string, unknown>) || {};
+          const explicitBgId =
+            typeof dataObj.__bgJobId === 'string' && UUID_REGEX.test(dataObj.__bgJobId)
+              ? dataObj.__bgJobId
+              : undefined;
+          const whereClause = explicitBgId
+            ? { id: explicitBgId }
+            : UUID_REGEX.test(jobRef)
+              ? { OR: [{ id: jobRef }, { idempotencyKey: jobRef }] }
+              : { idempotencyKey: jobRef };
+
           const attempt = (job.attemptsMade || 0) + 1;
           const maxAttempts = job.opts?.attempts ?? 3;
           const fn = this.handlers.get(`${queueName}:${job.name}`);
 
           await this.prisma.backgroundJob.updateMany({
-            where: { OR: [{ id: jobRef }, { idempotencyKey: jobRef }] },
+            where: whereClause,
             data: { status: 'ACTIVE', attemptsMade: attempt },
           });
 
@@ -111,16 +127,18 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
             if (!fn) {
               throw new Error(`No job handler registered for ${queueName}:${job.name}`);
             }
-            await fn((job.data as Record<string, unknown>) || {});
+            const cleanPayload = { ...dataObj };
+            delete cleanPayload.__bgJobId;
+            await fn(cleanPayload);
             await this.prisma.backgroundJob.updateMany({
-              where: { OR: [{ id: jobRef }, { idempotencyKey: jobRef }] },
+              where: whereClause,
               data: { status: 'COMPLETED', completedAt: new Date(), lastError: null },
             });
           } catch (err) {
             const errorMsg = (err as Error).message || 'BullMQ job execution error';
             const isDeadLetter = attempt >= maxAttempts;
             await this.prisma.backgroundJob.updateMany({
-              where: { OR: [{ id: jobRef }, { idempotencyKey: jobRef }] },
+              where: whereClause,
               data: {
                 status: isDeadLetter ? 'DEAD_LETTER' : 'RETRY_SCHEDULED',
                 lastError: errorMsg,
@@ -129,7 +147,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
             throw err;
           }
         },
-        { connection: workerConn as any },
+        { connection: workerConn as any, concurrency: 5 },
       );
       this.bullWorkers.set(queueName, worker);
     }
@@ -162,29 +180,57 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       }
     }
 
-    const record = await this.prisma.backgroundJob.create({
-      data: {
-        queueName: opts.queueName,
-        jobName: opts.jobName,
-        idempotencyKey: opts.idempotencyKey ?? null,
-        payloadJson: opts.payload as any,
-        status: 'QUEUED',
-        maxAttempts,
-        nextRunAt,
-      },
-    });
+    let record: any;
+    try {
+      record = await this.prisma.backgroundJob.create({
+        data: {
+          queueName: opts.queueName,
+          jobName: opts.jobName,
+          idempotencyKey: opts.idempotencyKey ?? null,
+          payloadJson: opts.payload as any,
+          status: 'QUEUED',
+          maxAttempts,
+          nextRunAt,
+        },
+      });
+    } catch (err: any) {
+      if (err?.code === 'P2002' && opts.idempotencyKey) {
+        const raced = await this.prisma.backgroundJob.findUnique({
+          where: { idempotencyKey: opts.idempotencyKey },
+        });
+        if (raced) return raced;
+      }
+      throw err;
+    }
 
     if (this.bullActive && this.redisConnection) {
-      const queue =
-        this.ensureBullQueueAndWorker(opts.queueName) ||
-        new Queue(opts.queueName, { connection: this.redisConnection as any });
-      this.bullQueues.set(opts.queueName, queue);
-      await queue.add(opts.jobName, opts.payload, {
-        jobId: opts.idempotencyKey || record.id,
-        attempts: maxAttempts,
-        backoff: { type: 'exponential', delay: 2000 },
-        delay: opts.delayMs ?? 0,
-      });
+      try {
+        const queue =
+          this.ensureBullQueueAndWorker(opts.queueName) ||
+          new Queue(opts.queueName, { connection: this.redisConnection as any });
+        this.bullQueues.set(opts.queueName, queue);
+        await queue.add(
+          opts.jobName,
+          { ...opts.payload, __bgJobId: record.id },
+          {
+            jobId: record.id,
+            attempts: maxAttempts,
+            backoff: { type: 'exponential', delay: 2000 },
+            delay: opts.delayMs ?? 0,
+            removeOnComplete: { age: 3600, count: 500 },
+            removeOnFail: { age: 7 * 24 * 3600, count: 500 },
+          },
+        );
+      } catch (err) {
+        await this.prisma.backgroundJob.update({
+          where: { id: record.id },
+          data: {
+            status: 'RETRY_SCHEDULED',
+            lastError: `BullMQ enqueue deferred: ${(err as Error).message}`,
+            nextRunAt: new Date(Date.now() + 10_000),
+          },
+        });
+      }
     } else if (!opts.delayMs) {
       await this.processSingleDbJob(record.id);
     }
@@ -194,34 +240,111 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
 
   @Cron(CronExpression.EVERY_30_SECONDS)
   async pollDueDatabaseJobs(): Promise<void> {
-    if (this.bullActive) return;
+    if (this.isPollingJobs) return;
+    this.isPollingJobs = true;
+    try {
+      const staleCutoff = new Date(Date.now() - 5 * 60 * 1000);
+      if (typeof (this.prisma as any).$executeRaw === 'function') {
+        await (this.prisma as any).$executeRaw`
+          UPDATE "background_jobs"
+          SET
+            "status" = CASE WHEN "attempts_made" >= "max_attempts" THEN 'DEAD_LETTER' ELSE 'RETRY_SCHEDULED' END,
+            "next_run_at" = NOW(),
+            "last_error" = CASE
+              WHEN "attempts_made" >= "max_attempts" THEN 'Exhausted maxAttempts after stale ACTIVE lock recovery'
+              ELSE 'Recovered stale ACTIVE lock after worker interruption'
+            END
+          WHERE "status" = 'ACTIVE' AND "updated_at" < ${staleCutoff}
+        `;
+      } else {
+        await this.prisma.backgroundJob.updateMany({
+          where: { status: 'ACTIVE', updatedAt: { lt: staleCutoff } },
+          data: {
+            status: 'RETRY_SCHEDULED',
+            nextRunAt: new Date(),
+            lastError: 'Recovered stale ACTIVE lock after worker interruption',
+          },
+        });
+      }
 
-    // Recover jobs stranded in ACTIVE after a worker crash >5 minutes ago
-    const staleCutoff = new Date(Date.now() - 5 * 60 * 1000);
-    await this.prisma.backgroundJob.updateMany({
-      where: {
-        status: 'ACTIVE',
-        updatedAt: { lt: staleCutoff },
-      },
+      if (this.bullActive) {
+        // Only rescue orphaned QUEUED/RETRY_SCHEDULED DB jobs whose BullMQ add failed >60s ago
+        const rescueCutoff = new Date(Date.now() - 60_000);
+        const stranded = await this.prisma.backgroundJob.findMany({
+          where: {
+            status: 'RETRY_SCHEDULED',
+            nextRunAt: { lte: new Date() },
+            updatedAt: { lt: rescueCutoff },
+          },
+          take: 10,
+        });
+        for (const job of stranded) {
+          await this.processSingleDbJob(job.id);
+        }
+        return;
+      }
+
+      let dueJobs: any[] = [];
+      if (typeof this.prisma.$queryRaw === 'function') {
+        const now = new Date();
+        const lockedIds = await this.prisma.$queryRaw<Array<{ id: string }>>`
+          SELECT id FROM "background_jobs"
+          WHERE "status" IN ('QUEUED', 'RETRY_SCHEDULED') AND "next_run_at" <= ${now}
+          ORDER BY "next_run_at" ASC
+          LIMIT 20
+          FOR UPDATE SKIP LOCKED
+        `;
+        if (lockedIds.length > 0) {
+          dueJobs = await this.prisma.backgroundJob.findMany({
+            where: { id: { in: lockedIds.map((r) => r.id) } },
+            orderBy: { nextRunAt: 'asc' },
+          });
+        }
+      } else {
+        dueJobs = await this.prisma.backgroundJob.findMany({
+          where: {
+            status: { in: ['QUEUED', 'RETRY_SCHEDULED'] },
+            nextRunAt: { lte: new Date() },
+          },
+          orderBy: { nextRunAt: 'asc' },
+          take: 20,
+        });
+      }
+
+      for (const job of dueJobs) {
+        await this.processSingleDbJob(job.id);
+      }
+    } finally {
+      this.isPollingJobs = false;
+    }
+  }
+
+  async replayDeadLetterJob(id: string) {
+    const job = await this.prisma.backgroundJob.findUnique({ where: { id } });
+    if (!job) throw new NotFoundException('Background job not found');
+    if (job.status === 'ACTIVE' || job.status === 'COMPLETED') {
+      throw new BadRequestException(`Cannot replay background job in ${job.status} status`);
+    }
+    const reset = await this.prisma.backgroundJob.update({
+      where: { id },
       data: {
-        status: 'RETRY_SCHEDULED',
+        status: 'QUEUED',
+        attemptsMade: 0,
+        lastError: null,
         nextRunAt: new Date(),
-        lastError: 'Recovered stale ACTIVE lock after worker interruption',
       },
     });
-
-    const dueJobs = await this.prisma.backgroundJob.findMany({
-      where: {
-        status: { in: ['QUEUED', 'RETRY_SCHEDULED'] },
-        nextRunAt: { lte: new Date() },
-      },
-      orderBy: { nextRunAt: 'asc' },
-      take: 20,
-    });
-
-    for (const job of dueJobs) {
+    if (this.bullActive && this.redisConnection) {
+      const queue = this.ensureBullQueueAndWorker(job.queueName);
+      await queue?.add(
+        job.jobName,
+        { ...((job.payloadJson as Record<string, unknown>) || {}), __bgJobId: job.id },
+        { jobId: job.id, attempts: job.maxAttempts },
+      );
+    } else {
       await this.processSingleDbJob(job.id);
     }
+    return reset;
   }
 
   async processSingleDbJob(jobId: string): Promise<void> {

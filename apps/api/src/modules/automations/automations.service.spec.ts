@@ -66,7 +66,13 @@ describe('AutomationsService Condition Engine', () => {
       workflowId: 'wf-1',
       status: 'RUNNING',
       attemptCount: 0,
-      triggerPayloadJson: { leadId: 'lead-1', ownerId: 'user-1', companyName: 'TestCorp', participantCount: 6 },
+      triggerPayloadJson: {
+        leadId: 'lead-1',
+        ownerId: 'user-1',
+        companyName: 'TestCorp',
+        participantCount: 6,
+        _authContext: { trustedSystem: true },
+      },
       stepLogsJson: [],
     };
     const workflow = {
@@ -170,7 +176,13 @@ describe('AutomationsService Condition Engine', () => {
       workflowId: 'wf-retry-1',
       status: 'RUNNING',
       attemptCount: 0,
-      triggerPayloadJson: { leadId: 'lead-1', ownerId: 'user-1', participantCount: 10, companyName: 'ACME' },
+      triggerPayloadJson: {
+        leadId: 'lead-1',
+        ownerId: 'user-1',
+        participantCount: 10,
+        companyName: 'ACME',
+        _authContext: { trustedSystem: true },
+      },
       stepLogsJson: [],
     };
     const workflow = {

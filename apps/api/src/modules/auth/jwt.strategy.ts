@@ -8,6 +8,8 @@ import { AuthenticatedUser } from '../../common/decorators/auth.decorators';
 interface JwtPayload {
   sub: string;
   email: string;
+  tv?: number;
+  iat?: number;
 }
 
 @Injectable()
@@ -55,6 +57,19 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
 
     if (!user || !user.isActive || user.deletedAt) {
       throw new UnauthorizedException('Account is inactive or revoked');
+    }
+
+    const tokenVersion = (user as { tokenVersion?: number }).tokenVersion ?? 0;
+    if (payload.tv !== undefined && payload.tv !== tokenVersion) {
+      throw new UnauthorizedException('Session has been revoked');
+    }
+    const passwordChangedAt = (user as { passwordChangedAt?: Date | null }).passwordChangedAt;
+    if (
+      passwordChangedAt &&
+      typeof payload.iat === 'number' &&
+      payload.iat * 1000 < passwordChangedAt.getTime() - 1000
+    ) {
+      throw new UnauthorizedException('Session invalidated by password change');
     }
 
     const roles = user.userRoles.map((ur) => ur.role.code);

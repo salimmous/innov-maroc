@@ -128,16 +128,27 @@ export class CryptoService {
     return String(binary % 1_000_000).padStart(6, '0');
   }
 
-  verifyTotpCode(secretBase32: string, code: string, windowSteps = 1, nowMs = Date.now()): boolean {
+  verifyTotpCodeWithStep(
+    secretBase32: string,
+    code: string,
+    windowSteps = 1,
+    nowMs = Date.now(),
+  ): { valid: boolean; step: number | null } {
     const normalized = code.trim();
-    if (!/^\d{6}$/.test(normalized)) return false;
+    if (!/^\d{6}$/.test(normalized)) return { valid: false, step: null };
+    const baseStep = Math.floor(nowMs / 1000 / 30);
     for (let offset = -windowSteps; offset <= windowSteps; offset++) {
-      const candidate = this.generateTotpCode(secretBase32, nowMs + offset * 30_000);
+      const stepTimeMs = (baseStep + offset) * 30_000;
+      const candidate = this.generateTotpCode(secretBase32, stepTimeMs);
       if (this.safeCompare(candidate, normalized)) {
-        return true;
+        return { valid: true, step: baseStep + offset };
       }
     }
-    return false;
+    return { valid: false, step: null };
+  }
+
+  verifyTotpCode(secretBase32: string, code: string, windowSteps = 1, nowMs = Date.now()): boolean {
+    return this.verifyTotpCodeWithStep(secretBase32, code, windowSteps, nowMs).valid;
   }
 
   buildOtpAuthUri(email: string, secretBase32: string, issuer = 'INNOV MAROC OS'): string {

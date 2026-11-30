@@ -16,16 +16,18 @@ import {
   Query,
   UseGuards,
 } from '@nestjs/common';
+import { Cron, CronExpression } from '@nestjs/schedule';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import {
   AppointmentLifecycleStatus,
   AutomationExecutionStatus,
   AutomationTriggerType,
+  Prisma,
   PriorityLevel,
   QuotationStatus,
   TaskType,
 } from '@prisma/client';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import * as nodemailer from 'nodemailer';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import {
@@ -36,7 +38,41 @@ import {
 import { JwtAuthGuard, PermissionsGuard } from '../../common/guards/rbac.guards';
 import { AiOrchestratorService, AiModule } from '../ai/ai.module';
 import { JobsService, OutboxService } from '../jobs/jobs.module';
-import { ToggleWorkflowDto, TriggerAutomationDto } from './dto/automations.dto';
+import {
+  CreateWorkflowDto,
+  RejectExecutionDto,
+  ToggleWorkflowDto,
+  TriggerAutomationDto,
+  UpdateWorkflowDto,
+} from './dto/automations.dto';
+
+export interface AutomationTriggerContext {
+  actorUserId?: string;
+  actorPermissions?: string[];
+  trustedSystem?: boolean;
+  correlationId?: string;
+  executionDepth?: number;
+}
+
+const OUTBOX_EVENT_TRIGGER_MAP: Array<[string, AutomationTriggerType]> = [
+  ['INCOMING_EMAIL', AutomationTriggerType.INCOMING_EMAIL],
+  ['INCOMING_WHATSAPP', AutomationTriggerType.INCOMING_WHATSAPP],
+  ['NEW_FACEBOOK_LEAD', AutomationTriggerType.NEW_FACEBOOK_LEAD],
+  ['APPOINTMENT_REQUEST', AutomationTriggerType.APPOINTMENT_REQUEST],
+  ['APPOINTMENT_CONFIRMED', AutomationTriggerType.APPOINTMENT_CONFIRMED],
+  ['CUSTOMER_REPLY', AutomationTriggerType.CUSTOMER_REPLY],
+  ['QUOTATION_SENT', AutomationTriggerType.QUOTATION_SENT],
+  ['REGISTRATION_CONFIRMED', AutomationTriggerType.REGISTRATION_CONFIRMED],
+  ['TRAINING_APPROACHING', AutomationTriggerType.TRAINING_APPROACHING],
+  ['TRAINING_COMPLETED', AutomationTriggerType.TRAINING_COMPLETED],
+  ['PAYMENT_RECEIVED', AutomationTriggerType.PAYMENT_RECEIVED],
+  ['INVOICE_OVERDUE', AutomationTriggerType.INVOICE_OVERDUE],
+  ['CUSTOMER_INACTIVE', AutomationTriggerType.CUSTOMER_INACTIVE],
+  ['SUPPORT_TICKET_CREATED', AutomationTriggerType.SUPPORT_TICKET_CREATED],
+  ['CONTRACT_EXPIRING', AutomationTriggerType.CONTRACT_EXPIRING],
+];
+
+const UNSAFE_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 export interface WorkflowCondition {
   field: string;
@@ -209,6 +245,7 @@ export const WORKFLOW_ACTION_REGISTRY: Record<
 @Injectable()
 export class AutomationsService implements OnModuleInit {
   private readonly logger = new Logger(AutomationsService.name);
+  private isRecoveringStale = false;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -234,19 +271,135 @@ export class AutomationsService implements OnModuleInit {
         String(event.payload?.source || '').toUpperCase() === 'WEBSITE'
           ? AutomationTriggerType.NEW_WEBSITE_LEAD
           : AutomationTriggerType.NEW_LEAD;
-      await this.triggerEvent(trigger, `outbox:${event.idempotencyKey}`, {
-        ...event.payload,
-        outboxEventId: event.id,
-      });
+      const eventKey = String(event.payload?.eventKey || `outbox:${event.idempotencyKey}`);
+      const correlationId = event.payload?.correlationId
+        ? String(event.payload.correlationId)
+        : event.idempotencyKey;
+      await this.triggerEvent(
+        trigger,
+        eventKey,
+        {
+          ...event.payload,
+          outboxEventId: event.id,
+        },
+        {
+          trustedSystem: true,
+          correlationId,
+        },
+      );
     });
+
+    for (const [eventName, triggerType] of OUTBOX_EVENT_TRIGGER_MAP) {
+      this.outbox?.registerSubscriber(eventName, async (event) => {
+        const eventKey = String(event.payload?.eventKey || `outbox:${event.idempotencyKey}`);
+        const correlationId = event.payload?.correlationId
+          ? String(event.payload.correlationId)
+          : event.idempotencyKey;
+        await this.triggerEvent(
+          triggerType,
+          eventKey,
+          {
+            ...event.payload,
+            outboxEventId: event.id,
+          },
+          {
+            trustedSystem: true,
+            correlationId,
+          },
+        );
+      });
+    }
+  }
+
+  @Cron(CronExpression.EVERY_MINUTE)
+  async recoverStaleExecutions(): Promise<void> {
+    if (this.isRecoveringStale || !this.prisma.automationExecution?.findMany) {
+      return;
+    }
+    this.isRecoveringStale = true;
+    try {
+      const now = new Date();
+      const staleStartedCutoff = new Date(now.getTime() - 120_000);
+      const stale = await this.prisma.automationExecution.findMany({
+        where: {
+          status: AutomationExecutionStatus.RUNNING,
+          OR: [
+            { lockedUntil: { lt: now } },
+            { lockedUntil: null, startedAt: { lt: staleStartedCutoff } },
+          ],
+        },
+        include: { workflow: { select: { id: true, maxRetries: true } } },
+        take: 25,
+      });
+      if (!Array.isArray(stale) || stale.length === 0) return;
+
+      for (const exec of stale) {
+        const lockOwner = `recovery-${randomUUID().slice(0, 8)}`;
+        const nextLockUntil = new Date(Date.now() + 90_000);
+        const claimed = await this.prisma.automationExecution.updateMany({
+          where: {
+            id: exec.id,
+            status: AutomationExecutionStatus.RUNNING,
+            OR: [
+              { lockedUntil: { lt: now } },
+              { lockedUntil: null, startedAt: { lt: staleStartedCutoff } },
+            ],
+          },
+          data: {
+            lockOwner,
+            lockedUntil: nextLockUntil,
+          },
+        });
+        if (!claimed?.count) continue;
+
+        const maxRetries = Math.max(1, Number(exec.workflow?.maxRetries ?? 3));
+        if ((exec.attemptCount || 0) >= maxRetries) {
+          const prevLogs = Array.isArray(exec.stepLogsJson) ? (exec.stepLogsJson as any[]) : [];
+          await this.prisma.automationExecution.updateMany({
+            where: { id: exec.id, status: AutomationExecutionStatus.RUNNING },
+            data: {
+              status: AutomationExecutionStatus.DEAD_LETTER,
+              errorMessage: 'Stale worker lock recovery exceeded max retries',
+              lockedUntil: null,
+              lockOwner: null,
+              completedAt: new Date(),
+              stepLogsJson: [
+                ...prevLogs,
+                { step: 'stale_lock_recovery', status: 'DEAD_LETTER', at: new Date().toISOString() },
+              ] as any,
+            },
+          });
+          continue;
+        }
+
+        await this.runActionsWithRetry(exec.workflowId, exec.id, maxRetries).catch((err) => {
+          this.logger.warn(
+            `Stale automation execution recovery failed for ${exec.id}: ${(err as Error).message}`,
+          );
+        });
+      }
+    } finally {
+      this.isRecoveringStale = false;
+    }
   }
 
   private resolveConditionField(payload: Record<string, any>, field: string): unknown {
-    if (!field || !payload) return undefined;
+    if (!field || !payload || typeof payload !== 'object') return undefined;
+    if (UNSAFE_OBJECT_KEYS.has(field)) return undefined;
     if (Object.prototype.hasOwnProperty.call(payload, field)) {
       return payload[field];
     }
-    return field.split('.').reduce<any>((acc, key) => (acc != null ? acc[key] : undefined), payload);
+    let current: any = payload;
+    for (const key of field.split('.')) {
+      if (!key || UNSAFE_OBJECT_KEYS.has(key) || current == null || typeof current !== 'object') {
+        return undefined;
+      }
+      if (!Object.prototype.hasOwnProperty.call(current, key)) {
+        return undefined;
+      }
+      current = current[key];
+    }
+    return current;
   }
 
   private evaluateSingleCondition(cond: WorkflowCondition, payload: Record<string, any>): boolean {
@@ -274,10 +427,22 @@ export class AutomationsService implements OnModuleInit {
               .map((v) => v.trim());
         return list.includes(actual as any) || list.includes(String(actual ?? ''));
       }
-      case 'gt':
-        return Number(actual) > Number(cond.value);
-      case 'lt':
-        return Number(actual) < Number(cond.value);
+      case 'gt': {
+        if (actual === null || actual === undefined || actual === '' || Array.isArray(actual)) {
+          return false;
+        }
+        const lhs = Number(actual);
+        const rhs = Number(cond.value);
+        return Number.isFinite(lhs) && Number.isFinite(rhs) && lhs > rhs;
+      }
+      case 'lt': {
+        if (actual === null || actual === undefined || actual === '' || Array.isArray(actual)) {
+          return false;
+        }
+        const lhs = Number(actual);
+        const rhs = Number(cond.value);
+        return Number.isFinite(lhs) && Number.isFinite(rhs) && lhs < rhs;
+      }
       default:
         return false;
     }
@@ -294,92 +459,185 @@ export class AutomationsService implements OnModuleInit {
       : conditions.every((cond) => this.evaluateSingleCondition(cond, payload));
   }
 
+  private buildDefinitionSnapshot(wf: {
+    version?: number;
+    triggerType: AutomationTriggerType;
+    conditionsJson: unknown;
+    branchesJson: unknown;
+    actionsJson: unknown;
+    escalationConfigJson: unknown;
+    requiresApproval: boolean;
+    approvalRoleCode?: string | null;
+    maxRetries: number;
+  }) {
+    return {
+      version: Number(wf.version ?? 1),
+      triggerType: wf.triggerType,
+      conditionsJson: wf.conditionsJson,
+      branchesJson: wf.branchesJson,
+      actionsJson: wf.actionsJson,
+      escalationConfigJson: wf.escalationConfigJson,
+      requiresApproval: Boolean(wf.requiresApproval),
+      approvalRoleCode: wf.approvalRoleCode || null,
+      maxRetries: Number(wf.maxRetries ?? 3),
+    };
+  }
+
+  private async createExecutionIdempotent(
+    idempotencyKey: string,
+    data: Prisma.AutomationExecutionUncheckedCreateInput,
+  ): Promise<{ execution: any; deduplicated: boolean }> {
+    try {
+      const created = await this.prisma.automationExecution.create({ data });
+      return { execution: created, deduplicated: false };
+    } catch (err) {
+      if ((err as { code?: string })?.code === 'P2002') {
+        const existing = await this.prisma.automationExecution.findUnique({
+          where: { idempotencyKey },
+        });
+        if (existing) {
+          return { execution: existing, deduplicated: true };
+        }
+      }
+      throw err;
+    }
+  }
+
   async triggerEvent(
     triggerType: AutomationTriggerType,
     eventKey: string,
     payload: Record<string, any>,
+    context?: AutomationTriggerContext,
   ) {
-    // Store raw AutomationEvent with conditional atomic lock claim
+    const executionDepth = Number(context?.executionDepth ?? payload?._authContext?.executionDepth ?? 0);
+    if (executionDepth > 5) {
+      throw new BadRequestException('Automation execution depth limit exceeded (cycle guard)');
+    }
+
+    const correlationId =
+      context?.correlationId ||
+      (typeof payload?.correlationId === 'string' && payload.correlationId.trim()) ||
+      `corr-${randomUUID().slice(0, 12)}`;
+
+    const {
+      _authContext: _ignoredAuthCtx,
+      actorPermissions: _ignoredPerms,
+      approved: _ignoredApproved,
+      actorUserId: _ignoredActorUserId,
+      ...cleanPayload
+    } = payload || {};
+
+    const trustedSystem = context?.trustedSystem ?? true;
+    const safePayload: Record<string, any> = {
+      ...cleanPayload,
+      correlationId,
+      ...(context?.actorUserId ? { actorUserId: context.actorUserId } : {}),
+      _authContext: {
+        trustedSystem,
+        actorUserId: context?.actorUserId,
+        actorPermissions: Array.isArray(context?.actorPermissions)
+          ? context!.actorPermissions.map(String)
+          : [],
+        correlationId,
+        executionDepth: executionDepth + 1,
+      } satisfies AutomationTriggerContext,
+    };
+
     const fullEventKey = `${triggerType}:${eventKey}`;
     const lockOwner = `worker-${randomUUID().slice(0, 8)}`;
     const now = new Date();
     const lockExpiry = new Date(now.getTime() + 60_000);
-    const existingEvt = await this.prisma.automationEvent
-      .findUnique({ where: { eventKey: fullEventKey } })
-      .catch(() => null);
-    if (!existingEvt) {
-      await this.prisma.automationEvent
-        .create({
+
+    let eventLockAcquired = true;
+    if (this.prisma.automationEvent?.create) {
+      try {
+        await this.prisma.automationEvent.create({
           data: {
             eventKey: fullEventKey,
             triggerType,
-            sourceModule: String(payload.sourceModule || 'SYSTEM'),
-            payloadJson: payload as any,
+            sourceModule: String(cleanPayload.sourceModule || 'SYSTEM'),
+            payloadJson: cleanPayload as any,
             status: 'PROCESSING',
             lockOwner,
             lockedUntil: lockExpiry,
           },
-        })
-        .catch(() => null);
-    } else {
-      await this.prisma.automationEvent
-        .updateMany({
-          where: {
-            eventKey: fullEventKey,
-            OR: [{ lockedUntil: null }, { lockedUntil: { lt: now } }],
-          },
-          data: {
-            lockOwner,
-            lockedUntil: lockExpiry,
-            status: 'PROCESSING',
-          },
-        })
-        .catch(() => null);
+        });
+      } catch (err) {
+        if ((err as { code?: string })?.code === 'P2002') {
+          const claimed = await this.prisma.automationEvent
+            .updateMany({
+              where: {
+                eventKey: fullEventKey,
+                OR: [{ lockedUntil: null }, { lockedUntil: { lt: now } }],
+              },
+              data: {
+                lockOwner,
+                lockedUntil: lockExpiry,
+                status: 'PROCESSING',
+              },
+            })
+            .catch(() => ({ count: 0 }));
+          if (!claimed || claimed.count === 0) {
+            eventLockAcquired = false;
+          }
+        }
+      }
     }
 
-    const workflows = await this.prisma.automationWorkflow.findMany({
-      where: { triggerType, isActive: true },
-    });
+    if (!eventLockAcquired) {
+      return [{ eventKey: fullEventKey, deduplicated: true, lockActive: true }];
+    }
 
     const results = [];
-    for (const wf of workflows) {
-      const idempotencyKey = `${wf.id}:${eventKey}`;
-      const existing = await this.prisma.automationExecution.findUnique({
-        where: { idempotencyKey },
+    try {
+      const workflows = await this.prisma.automationWorkflow.findMany({
+        where: { triggerType, isActive: true },
       });
-      if (existing) {
-        results.push({ workflowId: wf.id, execution: existing, deduplicated: true });
-        continue;
-      }
 
-      const conditions = (wf.conditionsJson as unknown as WorkflowCondition[]) || [];
-      const conditionLogic =
-        (wf.escalationConfigJson as Record<string, unknown> | null)?.conditionLogic === 'OR'
-          ? 'OR'
-          : 'AND';
-      const matched = this.evaluateConditions(conditions, payload, conditionLogic);
+      for (const wf of workflows) {
+        const idempotencyKey = `${wf.id}:${eventKey}`;
+        const existing = await this.prisma.automationExecution.findUnique({
+          where: { idempotencyKey },
+        });
+        if (existing) {
+          results.push({ workflowId: wf.id, execution: existing, deduplicated: true });
+          continue;
+        }
 
-      if (!matched) {
-        const skipped = await this.prisma.automationExecution.create({
-          data: {
+        const snapshot = this.buildDefinitionSnapshot(wf);
+        const conditions = (wf.conditionsJson as unknown as WorkflowCondition[]) || [];
+        const conditionLogic =
+          (wf.escalationConfigJson as Record<string, unknown> | null)?.conditionLogic === 'OR'
+            ? 'OR'
+            : 'AND';
+        const matched = this.evaluateConditions(conditions, safePayload, conditionLogic);
+
+        if (!matched) {
+          const { execution, deduplicated } = await this.createExecutionIdempotent(idempotencyKey, {
             workflowId: wf.id,
             idempotencyKey,
-            triggerPayloadJson: payload,
+            workflowVersion: wf.version ?? 1,
+            definitionSnapshotJson: snapshot as any,
+            correlationId,
+            executionDepth: executionDepth + 1,
+            triggerPayloadJson: safePayload,
             status: AutomationExecutionStatus.SKIPPED,
             stepLogsJson: [{ step: 'conditions', matched: false }],
             completedAt: new Date(),
-          },
-        });
-        results.push({ workflowId: wf.id, execution: skipped, deduplicated: false });
-        continue;
-      }
+          });
+          results.push({ workflowId: wf.id, execution, deduplicated });
+          continue;
+        }
 
-      if (wf.isTestMode) {
-        const dryRun = await this.prisma.automationExecution.create({
-          data: {
+        if (wf.isTestMode) {
+          const { execution, deduplicated } = await this.createExecutionIdempotent(idempotencyKey, {
             workflowId: wf.id,
             idempotencyKey,
-            triggerPayloadJson: payload,
+            workflowVersion: wf.version ?? 1,
+            definitionSnapshotJson: snapshot as any,
+            correlationId,
+            executionDepth: executionDepth + 1,
+            triggerPayloadJson: safePayload,
             status: AutomationExecutionStatus.COMPLETED,
             stepLogsJson: [
               {
@@ -389,47 +647,64 @@ export class AutomationsService implements OnModuleInit {
               },
             ] as any,
             completedAt: new Date(),
-          },
-        });
-        results.push({ workflowId: wf.id, execution: dryRun, deduplicated: false });
-        continue;
-      }
+          });
+          results.push({ workflowId: wf.id, execution, deduplicated });
+          continue;
+        }
 
-      if (wf.requiresApproval) {
-        const waiting = await this.prisma.automationExecution.create({
-          data: {
+        if (wf.requiresApproval) {
+          const { execution, deduplicated } = await this.createExecutionIdempotent(idempotencyKey, {
             workflowId: wf.id,
             idempotencyKey,
-            triggerPayloadJson: payload,
+            workflowVersion: wf.version ?? 1,
+            definitionSnapshotJson: snapshot as any,
+            correlationId,
+            executionDepth: executionDepth + 1,
+            triggerPayloadJson: safePayload,
             status: AutomationExecutionStatus.WAITING_APPROVAL,
             stepLogsJson: [{ step: 'approval_gate', status: 'WAITING_APPROVAL' }],
-          },
-        });
-        results.push({ workflowId: wf.id, execution: waiting, deduplicated: false });
-        continue;
-      }
+          });
+          results.push({ workflowId: wf.id, execution, deduplicated });
+          continue;
+        }
 
-      const execution = await this.prisma.automationExecution.create({
-        data: {
+        const execLockOwner = `exec-${randomUUID().slice(0, 8)}`;
+        const execLockUntil = new Date(Date.now() + 90_000);
+        const { execution, deduplicated } = await this.createExecutionIdempotent(idempotencyKey, {
           workflowId: wf.id,
           idempotencyKey,
-          triggerPayloadJson: payload,
+          workflowVersion: wf.version ?? 1,
+          definitionSnapshotJson: snapshot as any,
+          correlationId,
+          executionDepth: executionDepth + 1,
+          triggerPayloadJson: safePayload,
           status: AutomationExecutionStatus.RUNNING,
           attemptCount: 1,
+          lockOwner: execLockOwner,
+          lockedUntil: execLockUntil,
           startedAt: new Date(),
-        },
-      });
+        });
+        if (deduplicated) {
+          results.push({ workflowId: wf.id, execution, deduplicated: true });
+          continue;
+        }
 
-      const completed = await this.runActionsWithRetry(wf.id, execution.id, wf.maxRetries);
-      results.push({ workflowId: wf.id, execution: completed, deduplicated: false });
+        const completed = await this.runActionsWithRetry(wf.id, execution.id, wf.maxRetries);
+        results.push({ workflowId: wf.id, execution: completed, deduplicated: false });
+      }
+    } finally {
+      await this.prisma.automationEvent
+        ?.updateMany?.({
+          where: { eventKey: fullEventKey, lockOwner },
+          data: {
+            status: 'PROCESSED',
+            processedAt: new Date(),
+            lockedUntil: null,
+            lockOwner: null,
+          },
+        })
+        ?.catch(() => null);
     }
-
-    await this.prisma.automationEvent
-      .update({
-        where: { eventKey: `${triggerType}:${eventKey}` },
-        data: { status: 'PROCESSED', processedAt: new Date(), lockedUntil: null },
-      })
-      .catch(() => null);
 
     return results;
   }
@@ -460,12 +735,16 @@ export class AutomationsService implements OnModuleInit {
     }
 
     const prevLogs = Array.isArray(exec.stepLogsJson) ? (exec.stepLogsJson as any[]) : [];
-    await this.prisma.automationExecution.update({
-      where: { id: exec.id },
+    const lockOwner = `exec-${randomUUID().slice(0, 8)}`;
+    const lockedUntil = new Date(Date.now() + 90_000);
+    const claimed = await this.prisma.automationExecution.updateMany({
+      where: { id: exec.id, status: AutomationExecutionStatus.WAITING_APPROVAL },
       data: {
         approvedById: approverId,
         approvedAt: new Date(),
         status: AutomationExecutionStatus.RUNNING,
+        lockOwner,
+        lockedUntil,
         startedAt: new Date(),
         stepLogsJson: [
           ...prevLogs,
@@ -473,18 +752,102 @@ export class AutomationsService implements OnModuleInit {
         ] as any,
       },
     });
+    if (claimed.count === 0) {
+      throw new BadRequestException('Execution is no longer awaiting approval');
+    }
+
+    await this.prisma.auditLog
+      ?.create({
+        data: {
+          actorUserId: approverId,
+          action: 'AUTOMATION_EXECUTION_APPROVED',
+          entityType: 'AutomationExecution',
+          entityId: exec.id,
+        },
+      })
+      ?.catch(() => null);
 
     return this.runActionsWithRetry(exec.workflowId, exec.id, exec.workflow.maxRetries);
+  }
+
+  async rejectExecution(
+    executionId: string,
+    actorId: string,
+    approverRoles?: string[],
+    reason?: string,
+  ) {
+    const exec = await this.prisma.automationExecution.findUnique({
+      where: { id: executionId },
+      include: { workflow: true },
+    });
+    if (!exec) throw new NotFoundException('Automation execution not found');
+    if (exec.status !== AutomationExecutionStatus.WAITING_APPROVAL) {
+      throw new BadRequestException('Execution is not awaiting approval');
+    }
+
+    if (
+      exec.workflow.approvalRoleCode &&
+      Array.isArray(approverRoles) &&
+      !approverRoles.includes(exec.workflow.approvalRoleCode) &&
+      !approverRoles.includes('SUPER_ADMIN')
+    ) {
+      throw new ForbiddenException(
+        `Rejection requires role ${exec.workflow.approvalRoleCode}`,
+      );
+    }
+
+    const prevLogs = Array.isArray(exec.stepLogsJson) ? (exec.stepLogsJson as any[]) : [];
+    const now = new Date();
+    const updated = await this.prisma.automationExecution.updateMany({
+      where: { id: exec.id, status: AutomationExecutionStatus.WAITING_APPROVAL },
+      data: {
+        status: AutomationExecutionStatus.REJECTED,
+        rejectedById: actorId,
+        rejectedAt: now,
+        rejectionReason: reason?.trim() || 'Rejected by approver',
+        completedAt: now,
+        lockOwner: null,
+        lockedUntil: null,
+        stepLogsJson: [
+          ...prevLogs,
+          {
+            step: 'approval_rejected',
+            actorId,
+            reason: reason?.trim() || 'Rejected by approver',
+            rejectedAt: now.toISOString(),
+          },
+        ] as any,
+      },
+    });
+    if (updated.count === 0) {
+      throw new BadRequestException('Execution is no longer awaiting approval');
+    }
+
+    await this.prisma.auditLog
+      ?.create({
+        data: {
+          actorUserId: actorId,
+          action: 'AUTOMATION_EXECUTION_REJECTED',
+          entityType: 'AutomationExecution',
+          entityId: exec.id,
+          afterJson: { reason: reason?.trim() || null } as any,
+        },
+      })
+      ?.catch(() => null);
+
+    return this.prisma.automationExecution.findUnique({ where: { id: exec.id } });
   }
 
   async pauseExecution(executionId: string, actorUserId: string) {
     const exec = await this.prisma.automationExecution.findUnique({ where: { id: executionId } });
     if (!exec) throw new NotFoundException('Automation execution not found');
-    if (
-      exec.status !== AutomationExecutionStatus.RUNNING &&
-      exec.status !== AutomationExecutionStatus.WAITING_APPROVAL
-    ) {
-      throw new BadRequestException('Only RUNNING or WAITING_APPROVAL executions can be paused');
+    if (exec.status === AutomationExecutionStatus.WAITING_APPROVAL) {
+      throw new BadRequestException(
+        'Cannot pause an execution awaiting approval; approve or reject it instead',
+      );
+    }
+    if (exec.status !== AutomationExecutionStatus.RUNNING) {
+      throw new BadRequestException('Only RUNNING executions can be paused');
     }
 
     const prevLogs = Array.isArray(exec.stepLogsJson) ? (exec.stepLogsJson as any[]) : [];
@@ -492,10 +855,12 @@ export class AutomationsService implements OnModuleInit {
       (l) => typeof l?.stepKey === 'string' && l.stepKey.startsWith('main:') && l.status === 'OK',
     ).length;
 
-    return this.prisma.automationExecution.update({
-      where: { id: executionId },
+    const claimed = await this.prisma.automationExecution.updateMany({
+      where: { id: executionId, status: AutomationExecutionStatus.RUNNING },
       data: {
         status: AutomationExecutionStatus.PENDING,
+        lockOwner: null,
+        lockedUntil: null,
         stepLogsJson: [
           ...prevLogs,
           {
@@ -507,6 +872,10 @@ export class AutomationsService implements OnModuleInit {
         ] as any,
       },
     });
+    if (claimed.count === 0) {
+      throw new BadRequestException('Execution state changed before pause completed');
+    }
+    return this.prisma.automationExecution.findUnique({ where: { id: executionId } });
   }
 
   async resumeExecution(executionId: string, actorUserId: string) {
@@ -518,6 +887,9 @@ export class AutomationsService implements OnModuleInit {
     if (exec.status !== AutomationExecutionStatus.PENDING) {
       throw new BadRequestException('Only paused or delayed (PENDING) executions can be resumed');
     }
+    if (exec.workflow.requiresApproval && !exec.approvedById) {
+      throw new ForbiddenException('Execution requires human approval before resuming');
+    }
 
     const prevLogs = Array.isArray(exec.stepLogsJson) ? (exec.stepLogsJson as any[]) : [];
     const lastResumeEntry = [...prevLogs]
@@ -525,16 +897,23 @@ export class AutomationsService implements OnModuleInit {
       .find((entry) => typeof entry?.resumeFromIndex === 'number');
     const resumeFromIndex = Number(lastResumeEntry?.resumeFromIndex ?? 0);
 
-    await this.prisma.automationExecution.update({
-      where: { id: executionId },
+    const lockOwner = `exec-${randomUUID().slice(0, 8)}`;
+    const lockedUntil = new Date(Date.now() + 90_000);
+    const claimed = await this.prisma.automationExecution.updateMany({
+      where: { id: executionId, status: AutomationExecutionStatus.PENDING },
       data: {
         status: AutomationExecutionStatus.RUNNING,
+        lockOwner,
+        lockedUntil,
         stepLogsJson: [
           ...prevLogs,
           { step: 'resumed_by_user', actorUserId, resumedAt: new Date().toISOString() },
         ] as any,
       },
     });
+    if (claimed.count === 0) {
+      throw new BadRequestException('Execution is no longer paused');
+    }
 
     return this.runActionsWithRetry(
       exec.workflowId,
@@ -553,14 +932,20 @@ export class AutomationsService implements OnModuleInit {
       !exec ||
       exec.status === AutomationExecutionStatus.CANCELLED ||
       exec.status === AutomationExecutionStatus.COMPLETED ||
-      exec.status === AutomationExecutionStatus.DEAD_LETTER
+      exec.status === AutomationExecutionStatus.DEAD_LETTER ||
+      exec.status === AutomationExecutionStatus.REJECTED
     ) {
       return exec;
     }
+    if (exec.workflow.requiresApproval && !exec.approvedById) {
+      return exec;
+    }
 
+    const lockOwner = `delay-${randomUUID().slice(0, 8)}`;
+    const lockedUntil = new Date(Date.now() + 90_000);
     const claimed = await this.prisma.automationExecution.updateMany({
       where: { id: executionId, status: AutomationExecutionStatus.PENDING },
-      data: { status: AutomationExecutionStatus.RUNNING },
+      data: { status: AutomationExecutionStatus.RUNNING, lockOwner, lockedUntil },
     });
     if (claimed.count === 0) {
       return exec;
@@ -593,15 +978,25 @@ export class AutomationsService implements OnModuleInit {
       replayedByUserId: actorUserId,
     };
 
-    await this.prisma.automationExecution.update({
-      where: { id: exec.id },
+    const lockOwner = `replay-${randomUUID().slice(0, 8)}`;
+    const lockedUntil = new Date(Date.now() + 90_000);
+    const claimed = await this.prisma.automationExecution.updateMany({
+      where: {
+        id: exec.id,
+        status: { in: [AutomationExecutionStatus.DEAD_LETTER, AutomationExecutionStatus.FAILED] },
+      },
       data: {
         triggerPayloadJson: sanitizedPayload,
         status: AutomationExecutionStatus.RUNNING,
         attemptCount: 0,
         errorMessage: null,
+        lockOwner,
+        lockedUntil,
       },
     });
+    if (claimed.count === 0) {
+      throw new BadRequestException('Execution was already claimed or replayed');
+    }
 
     return this.runActionsWithRetry(exec.workflowId, exec.id, exec.workflow.maxRetries);
   }
@@ -609,22 +1004,52 @@ export class AutomationsService implements OnModuleInit {
   async cancelExecution(executionId: string, actorUserId: string) {
     const exec = await this.prisma.automationExecution.findUnique({ where: { id: executionId } });
     if (!exec) throw new NotFoundException('Automation execution not found');
-    if (exec.status === AutomationExecutionStatus.COMPLETED) {
-      throw new BadRequestException('Cannot cancel an already completed execution');
+    if (
+      exec.status === AutomationExecutionStatus.COMPLETED ||
+      exec.status === AutomationExecutionStatus.REJECTED ||
+      exec.status === AutomationExecutionStatus.CANCELLED
+    ) {
+      throw new BadRequestException(`Cannot cancel execution in ${exec.status} state`);
     }
 
     const prevLogs = Array.isArray(exec.stepLogsJson) ? (exec.stepLogsJson as any[]) : [];
-    return this.prisma.automationExecution.update({
-      where: { id: executionId },
+    const claimed = await this.prisma.automationExecution.updateMany({
+      where: {
+        id: executionId,
+        status: {
+          notIn: [
+            AutomationExecutionStatus.COMPLETED,
+            AutomationExecutionStatus.REJECTED,
+            AutomationExecutionStatus.CANCELLED,
+          ],
+        },
+      },
       data: {
         status: AutomationExecutionStatus.CANCELLED,
         completedAt: new Date(),
+        lockOwner: null,
+        lockedUntil: null,
         stepLogsJson: [
           ...prevLogs,
           { step: 'cancelled_by_user', actorUserId, cancelledAt: new Date().toISOString() },
         ] as any,
       },
     });
+    if (claimed.count === 0) {
+      throw new BadRequestException('Execution reached terminal state before cancellation');
+    }
+
+    await this.prisma.backgroundJob
+      ?.updateMany?.({
+        where: {
+          idempotencyKey: { startsWith: `delay:${executionId}:` },
+          status: { in: ['QUEUED', 'PENDING'] },
+        },
+        data: { status: 'CANCELLED', completedAt: new Date() },
+      })
+      ?.catch(() => null);
+
+    return this.prisma.automationExecution.findUnique({ where: { id: executionId } });
   }
 
   async testWorkflowDryRun(workflowId: string, samplePayload: Record<string, any>) {
@@ -758,8 +1183,10 @@ export class AutomationsService implements OnModuleInit {
       );
     }
 
-    if (Array.isArray(payload.actorPermissions)) {
-      const perms = payload.actorPermissions.map(String);
+    const authCtx = payload._authContext as AutomationTriggerContext | undefined;
+    if (authCtx?.trustedSystem !== true) {
+      const rawPerms = authCtx?.actorPermissions ?? payload.actorPermissions;
+      const perms = Array.isArray(rawPerms) ? rawPerms.map(String) : [];
       if (
         !perms.includes('*') &&
         !perms.includes('automations:manage') &&
@@ -771,11 +1198,7 @@ export class AutomationsService implements OnModuleInit {
       }
     }
 
-    if (
-      action.type === 'SEND_APPROVED_MESSAGE' &&
-      !execution.approvedById &&
-      payload.approved !== true
-    ) {
+    if (action.type === 'SEND_APPROVED_MESSAGE' && !execution.approvedById) {
       throw new ForbiddenException(
         'SEND_APPROVED_MESSAGE requires explicit human approval prior to execution',
       );
@@ -787,11 +1210,12 @@ export class AutomationsService implements OnModuleInit {
       action.type,
     );
 
+    const actorId = authCtx?.actorUserId || payload.actorUserId;
     if (this.prisma.auditLog?.create) {
       await this.prisma.auditLog
         .create({
           data: {
-            actorUserId: payload.actorUserId ? String(payload.actorUserId) : null,
+            actorUserId: actorId ? String(actorId) : null,
             action: 'AUTOMATION_ACTION_EXECUTED',
             entityType: 'AutomationExecution',
             entityId: execution.id,
@@ -819,8 +1243,24 @@ export class AutomationsService implements OnModuleInit {
       where: { id: executionId },
     });
     const payload = (exec.triggerPayloadJson as Record<string, any>) || {};
-    const actions = (wf.actionsJson as unknown as WorkflowAction[]) || [];
-    const branches = (wf.branchesJson as unknown as WorkflowBranch[]) || [];
+    const snapshot =
+      exec.definitionSnapshotJson && typeof exec.definitionSnapshotJson === 'object'
+        ? (exec.definitionSnapshotJson as Record<string, any>)
+        : null;
+    const actions =
+      (snapshot?.actionsJson as WorkflowAction[] | undefined) ??
+      ((wf.actionsJson as unknown as WorkflowAction[]) || []);
+    const branches =
+      (snapshot?.branchesJson as WorkflowBranch[] | undefined) ??
+      ((wf.branchesJson as unknown as WorkflowBranch[]) || []);
+    const escalationConfig =
+      (snapshot?.escalationConfigJson as Record<string, unknown> | undefined) ??
+      ((wf.escalationConfigJson as Record<string, unknown> | null) || {});
+    const wfView = {
+      id: wf.id,
+      escalationConfigJson: escalationConfig,
+    };
+
     const logs: Array<Record<string, unknown>> = Array.isArray(exec.stepLogsJson)
       ? [...(exec.stepLogsJson as Array<Record<string, unknown>>)]
       : [];
@@ -831,8 +1271,25 @@ export class AutomationsService implements OnModuleInit {
     );
 
     let attempt = exec.attemptCount || 0;
-    const maxTotalAttempts = Math.max(1, maxRetries);
+    const maxTotalAttempts = Math.max(1, Number(snapshot?.maxRetries ?? maxRetries ?? 1));
     while (attempt < maxTotalAttempts) {
+      if (attempt > (exec.attemptCount || 0)) {
+        const currentExec = await this.prisma.automationExecution.findUnique({
+          where: { id: executionId },
+          select: { status: true },
+        });
+        if (
+          !currentExec ||
+          currentExec.status === AutomationExecutionStatus.CANCELLED ||
+          currentExec.status === AutomationExecutionStatus.REJECTED
+        ) {
+          return this.prisma.automationExecution.findUniqueOrThrow({ where: { id: executionId } });
+        }
+        const backoffMs =
+          process.env.NODE_ENV === 'test' ? 10 : Math.min(2000, 150 * Math.pow(2, attempt - 1));
+        await new Promise((resolve) => setTimeout(resolve, backoffMs));
+      }
+
       attempt++;
       try {
         if (payload.simulateFailure === true) {
@@ -853,6 +1310,7 @@ export class AutomationsService implements OnModuleInit {
               action: 'DELAY',
               status: 'WAITING_TIMER',
               resumeFromIndex: i + 1,
+              at: new Date().toISOString(),
               detail,
             });
             return await this.prisma.automationExecution.update({
@@ -861,12 +1319,22 @@ export class AutomationsService implements OnModuleInit {
                 attemptCount: attempt,
                 stepLogsJson: logs as any,
                 status: AutomationExecutionStatus.PENDING,
+                lockOwner: null,
+                lockedUntil: null,
               },
             });
           }
 
-          const stepResult = await this.authorizeAndExecuteAction(wf, exec, action, payload);
-          logs.push({ stepKey, action: action.type, status: 'OK', detail: stepResult });
+          const stepStartedAt = Date.now();
+          const stepResult = await this.authorizeAndExecuteAction(wfView, exec, action, payload);
+          logs.push({
+            stepKey,
+            action: action.type,
+            status: 'OK',
+            startedAt: new Date(stepStartedAt).toISOString(),
+            durationMs: Date.now() - stepStartedAt,
+            detail: stepResult,
+          });
           completedKeys.add(stepKey);
           await this.prisma.automationExecution.update({
             where: { id: executionId },
@@ -875,7 +1343,7 @@ export class AutomationsService implements OnModuleInit {
         }
 
         const parallelBranches =
-          (wf.escalationConfigJson as Record<string, unknown> | null)?.parallelBranches === true &&
+          escalationConfig.parallelBranches === true &&
           !branches.some((b) => (b.actions || []).some((a) => a.type === 'DELAY'));
 
         if (parallelBranches && branches.length > 0) {
@@ -894,6 +1362,7 @@ export class AutomationsService implements OnModuleInit {
                   branch: branch.name,
                   status: 'OK',
                   matched: branchMatched,
+                  at: new Date().toISOString(),
                 });
                 completedKeys.add(evalKey);
               }
@@ -902,12 +1371,20 @@ export class AutomationsService implements OnModuleInit {
                   const bAction = branch.actions[j];
                   const bStepKey = `branch:${bIdx}:${j}:${bAction.type}`;
                   if (completedKeys.has(bStepKey)) continue;
-                  const stepResult = await this.authorizeAndExecuteAction(wf, exec, bAction, payload);
+                  const stepStartedAt = Date.now();
+                  const stepResult = await this.authorizeAndExecuteAction(
+                    wfView,
+                    exec,
+                    bAction,
+                    payload,
+                  );
                   logs.push({
                     stepKey: bStepKey,
                     branch: branch.name,
                     action: bAction.type,
                     status: 'OK',
+                    startedAt: new Date(stepStartedAt).toISOString(),
+                    durationMs: Date.now() - stepStartedAt,
                     detail: stepResult,
                   });
                   completedKeys.add(bStepKey);
@@ -935,6 +1412,7 @@ export class AutomationsService implements OnModuleInit {
                 branch: branch.name,
                 status: 'OK',
                 matched: branchMatched,
+                at: new Date().toISOString(),
               });
               completedKeys.add(evalKey);
             }
@@ -958,7 +1436,8 @@ export class AutomationsService implements OnModuleInit {
                     stepKey: bStepKey,
                     branch: branch.name,
                     action: 'DELAY',
-                    status: 'OK',
+                    status: 'WAITING_TIMER',
+                    at: new Date().toISOString(),
                     detail,
                   });
                   completedKeys.add(bStepKey);
@@ -968,16 +1447,26 @@ export class AutomationsService implements OnModuleInit {
                       attemptCount: attempt,
                       stepLogsJson: logs as any,
                       status: AutomationExecutionStatus.PENDING,
+                      lockOwner: null,
+                      lockedUntil: null,
                     },
                   });
                 }
 
-                const stepResult = await this.authorizeAndExecuteAction(wf, exec, bAction, payload);
+                const stepStartedAt = Date.now();
+                const stepResult = await this.authorizeAndExecuteAction(
+                  wfView,
+                  exec,
+                  bAction,
+                  payload,
+                );
                 logs.push({
                   stepKey: bStepKey,
                   branch: branch.name,
                   action: bAction.type,
                   status: 'OK',
+                  startedAt: new Date(stepStartedAt).toISOString(),
+                  durationMs: Date.now() - stepStartedAt,
                   detail: stepResult,
                 });
                 completedKeys.add(bStepKey);
@@ -990,6 +1479,28 @@ export class AutomationsService implements OnModuleInit {
           }
         }
 
+        if (this.prisma.automationExecution.updateMany) {
+          const completedClaim = await this.prisma.automationExecution.updateMany({
+            where: {
+              id: executionId,
+              status: AutomationExecutionStatus.RUNNING,
+            },
+            data: {
+              attemptCount: attempt,
+              stepLogsJson: logs as any,
+              status: AutomationExecutionStatus.COMPLETED,
+              completedAt: new Date(),
+              errorMessage: null,
+              lockOwner: null,
+              lockedUntil: null,
+            },
+          });
+          if (completedClaim?.count === 0) {
+            return this.prisma.automationExecution.findUniqueOrThrow({ where: { id: executionId } });
+          }
+          return this.prisma.automationExecution.findUniqueOrThrow({ where: { id: executionId } });
+        }
+
         return await this.prisma.automationExecution.update({
           where: { id: executionId },
           data: {
@@ -998,16 +1509,20 @@ export class AutomationsService implements OnModuleInit {
             status: AutomationExecutionStatus.COMPLETED,
             completedAt: new Date(),
             errorMessage: null,
+            lockOwner: null,
+            lockedUntil: null,
           },
         });
       } catch (err) {
         const msg = (err as Error).message;
-        logs.push({ attempt, status: 'ERROR', message: msg });
+        logs.push({ attempt, status: 'ERROR', message: msg, at: new Date().toISOString() });
         if (attempt >= maxTotalAttempts) {
-          const adminUser = await this.prisma.user.findFirst({
-            where: { isActive: true, deletedAt: null },
-            orderBy: { createdAt: 'asc' },
-          });
+          const adminUser = this.prisma.user?.findFirst
+            ? await this.prisma.user.findFirst({
+                where: { isActive: true, deletedAt: null },
+                orderBy: { createdAt: 'asc' },
+              })
+            : null;
           if (adminUser) {
             await this.prisma.notification.create({
               data: {
@@ -1030,9 +1545,22 @@ export class AutomationsService implements OnModuleInit {
               status: AutomationExecutionStatus.DEAD_LETTER,
               errorMessage: msg,
               completedAt: new Date(),
+              lockOwner: null,
+              lockedUntil: null,
             },
           });
         }
+
+        await this.prisma.automationExecution
+          .update({
+            where: { id: executionId },
+            data: {
+              attemptCount: attempt,
+              stepLogsJson: logs as any,
+              errorMessage: msg,
+            },
+          })
+          .catch(() => null);
       }
     }
 
@@ -1216,19 +1744,20 @@ export class AutomationsService implements OnModuleInit {
               include: { workflow: { select: { requiresApproval: true } } },
             })
           : null;
-        if (
-          execRecord?.workflow?.requiresApproval &&
-          !execRecord.approvedById &&
-          payload.approved !== true
-        ) {
+        if (!execRecord?.approvedById) {
           return { status: 'BLOCKED_REQUIRES_HUMAN_APPROVAL' };
         }
 
         const recipientEmail = payload.email ? String(payload.email).trim().toLowerCase() : '';
         if (recipientEmail) {
-          const suppressed = await this.prisma.suppressionEntry.findUnique({
-            where: { email: recipientEmail },
-          });
+          const emailHash = createHash('sha256').update(recipientEmail).digest('hex');
+          const suppressed = this.prisma.suppressionEntry.findFirst
+            ? await this.prisma.suppressionEntry.findFirst({
+                where: { OR: [{ email: recipientEmail }, { emailHash }] },
+              })
+            : await this.prisma.suppressionEntry.findUnique({
+                where: { email: recipientEmail },
+              });
           if (suppressed) {
             return { status: 'BLOCKED_SUPPRESSED_RECIPIENT', reason: suppressed.reason };
           }
@@ -1266,7 +1795,11 @@ export class AutomationsService implements OnModuleInit {
       }
 
       case 'CREATE_APPOINTMENT_REQUEST': {
-        const ref = `RDV-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`;
+        const ref = this.prisma.nextDocumentReference
+          ? await this.prisma.nextDocumentReference('RDV', () =>
+              this.prisma.appointmentRequest.count(),
+            )
+          : `RDV-${new Date().getFullYear()}-${String(Date.now()).slice(-4)}`;
         const req = await this.prisma.appointmentRequest.create({
           data: {
             reference: ref,
@@ -1286,7 +1819,9 @@ export class AutomationsService implements OnModuleInit {
         if (!payload.customerId) return { skipped: 'missing_customerId' };
         const tax = await this.prisma.taxConfiguration.findFirst({ where: { isDefault: true } });
         const rate = Number(tax?.ratePercent ?? 20);
-        const ref = `DEV-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`;
+        const ref = this.prisma.nextDocumentReference
+          ? await this.prisma.nextDocumentReference('DEV', () => this.prisma.quotation.count())
+          : `DEV-${new Date().getFullYear()}-${String(Date.now()).slice(-4)}`;
         const quote = await this.prisma.quotation.create({
           data: {
             reference: ref,
@@ -1310,9 +1845,14 @@ export class AutomationsService implements OnModuleInit {
         const email = payload.email ? String(payload.email).trim().toLowerCase() : null;
 
         if (email) {
-          const suppressed = await this.prisma.suppressionEntry.findUnique({
-            where: { email },
-          });
+          const emailHash = createHash('sha256').update(email).digest('hex');
+          const suppressed = this.prisma.suppressionEntry.findFirst
+            ? await this.prisma.suppressionEntry.findFirst({
+                where: { OR: [{ email }, { emailHash }] },
+              })
+            : await this.prisma.suppressionEntry.findUnique({
+                where: { email },
+              });
           if (suppressed) {
             return {
               segmentId: null,
@@ -1462,12 +2002,35 @@ export class AutomationsService implements OnModuleInit {
     return { valid: errors.length === 0, errors };
   }
 
+  private async recordWorkflowVersion(wf: any, actorUserId?: string) {
+    if (!this.prisma.automationWorkflowVersion?.create) return;
+    await this.prisma.automationWorkflowVersion
+      .create({
+        data: {
+          workflowId: wf.id,
+          version: wf.version ?? 1,
+          definitionJson: this.buildDefinitionSnapshot(wf) as any,
+          createdById: actorUserId || null,
+        },
+      })
+      .catch(() => null);
+  }
+
+  async listWorkflowVersions(workflowId: string) {
+    const wf = await this.prisma.automationWorkflow.findUnique({ where: { id: workflowId } });
+    if (!wf) throw new NotFoundException('Workflow not found');
+    return this.prisma.automationWorkflowVersion.findMany({
+      where: { workflowId },
+      orderBy: { version: 'desc' },
+    });
+  }
+
   async createWorkflow(
     input: {
       name: string;
       description?: string;
       triggerType: AutomationTriggerType;
-      conditions: WorkflowCondition[];
+      conditions?: WorkflowCondition[];
       branches?: WorkflowBranch[];
       actions: WorkflowAction[];
       escalationConfig?: Record<string, unknown>;
@@ -1483,7 +2046,7 @@ export class AutomationsService implements OnModuleInit {
       throw new BadRequestException(validation.errors.join(' '));
     }
 
-    return this.prisma.automationWorkflow.create({
+    const created = await this.prisma.automationWorkflow.create({
       data: {
         name: input.name.trim(),
         description: input.description || '',
@@ -1499,6 +2062,8 @@ export class AutomationsService implements OnModuleInit {
         createdById: creatorId,
       },
     });
+    await this.recordWorkflowVersion(created, creatorId);
+    return created;
   }
 
   async updateWorkflow(
@@ -1517,15 +2082,17 @@ export class AutomationsService implements OnModuleInit {
       maxRetries: number;
       isActive: boolean;
     }>,
+    actorUserId?: string,
   ) {
+    const existing = await this.prisma.automationWorkflow.findUnique({ where: { id } });
+    if (!existing) throw new NotFoundException('Workflow not found');
+
     if (
       input.name !== undefined ||
       input.triggerType !== undefined ||
       input.actions !== undefined ||
       input.branches !== undefined
     ) {
-      const existing = await this.prisma.automationWorkflow.findUnique({ where: { id } });
-      if (!existing) throw new NotFoundException('Workflow not found');
       const validation = this.validateWorkflowDefinition({
         name: input.name ?? existing.name,
         triggerType: input.triggerType ?? existing.triggerType,
@@ -1537,7 +2104,7 @@ export class AutomationsService implements OnModuleInit {
       }
     }
 
-    return this.prisma.automationWorkflow.update({
+    const updated = await this.prisma.automationWorkflow.update({
       where: { id },
       data: {
         ...(input.name !== undefined ? { name: input.name.trim() } : {}),
@@ -1561,9 +2128,13 @@ export class AutomationsService implements OnModuleInit {
         version: { increment: 1 },
       },
     });
+    await this.recordWorkflowVersion(updated, actorUserId);
+    return updated;
   }
 
   async toggleWorkflow(id: string, isActive: boolean) {
+    const existing = await this.prisma.automationWorkflow.findUnique({ where: { id } });
+    if (!existing) throw new NotFoundException('Workflow not found');
     return this.prisma.automationWorkflow.update({
       where: { id },
       data: { isActive: Boolean(isActive) },
@@ -1657,7 +2228,7 @@ export class AutomationsController {
     summary: 'Create 6-stage TRIGGER -> CONDITIONS -> ACTIONS -> APPROVAL -> EXECUTION -> MONITORING workflow',
   })
   createWorkflow(
-    @Body() body: Record<string, any>,
+    @Body() body: CreateWorkflowDto,
     @CurrentUser() user: AuthenticatedUser,
   ) {
     return this.automationsService.createWorkflow(body as any, user.id);
@@ -1665,8 +2236,18 @@ export class AutomationsController {
 
   @Patch('workflows/:id')
   @RequirePermissions('automations:manage')
-  updateWorkflow(@Param('id') id: string, @Body() body: Record<string, any>) {
-    return this.automationsService.updateWorkflow(id, body as any);
+  updateWorkflow(
+    @Param('id') id: string,
+    @Body() body: UpdateWorkflowDto,
+    @CurrentUser() user: AuthenticatedUser,
+  ) {
+    return this.automationsService.updateWorkflow(id, body as any, user.id);
+  }
+
+  @Get('workflows/:id/versions')
+  @RequirePermissions('automations:read')
+  listWorkflowVersions(@Param('id') id: string) {
+    return this.automationsService.listWorkflowVersions(id);
   }
 
   @Patch('workflows/:id/toggle')
@@ -1683,8 +2264,12 @@ export class AutomationsController {
 
   @Post('trigger')
   @RequirePermissions('automations:manage')
-  triggerManual(@Body() body: TriggerAutomationDto) {
-    return this.automationsService.triggerEvent(body.triggerType, body.eventKey, body.payload);
+  triggerManual(@Body() body: TriggerAutomationDto, @CurrentUser() user: AuthenticatedUser) {
+    return this.automationsService.triggerEvent(body.triggerType, body.eventKey, body.payload, {
+      trustedSystem: false,
+      actorUserId: user.id,
+      actorPermissions: user.permissions || [],
+    });
   }
 
   @Get('executions')
@@ -1696,7 +2281,17 @@ export class AutomationsController {
   @Post('executions/:id/approve')
   @RequirePermissions('automations:manage')
   approveExecution(@Param('id') id: string, @CurrentUser() user: AuthenticatedUser) {
-    return this.automationsService.approveAndResume(id, user.id, user.roles);
+    return this.automationsService.approveAndResume(id, user.id, user.roles || []);
+  }
+
+  @Post('executions/:id/reject')
+  @RequirePermissions('automations:manage')
+  rejectExecution(
+    @Param('id') id: string,
+    @Body() body: RejectExecutionDto,
+    @CurrentUser() user: AuthenticatedUser,
+  ) {
+    return this.automationsService.rejectExecution(id, user.id, user.roles || [], body?.reason);
   }
 
   @Post('executions/:id/pause')
