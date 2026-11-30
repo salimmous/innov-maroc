@@ -2,6 +2,7 @@ import {
   BadRequestException,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import {
   ActivityType,
@@ -17,12 +18,14 @@ import {
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { buildPaginationMeta } from '../../common/dto/pagination.dto';
 import { RealtimeGateway } from '../realtime/realtime.module';
+import { OutboxService } from '../jobs/jobs.module';
 
 @Injectable()
 export class CrmService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly realtime: RealtimeGateway,
+    @Optional() private readonly outbox?: OutboxService,
   ) {}
 
   private normalizePhone(phone?: string | null): string | null {
@@ -67,11 +70,17 @@ export class CrmService {
     return { score: clamped, priority };
   }
 
-  private async nextCode(prefix: string, modelCountFn: () => Promise<number>): Promise<string> {
+  private async nextCode(
+    prefix: string,
+    modelCountFn: () => Promise<number>,
+    tx?: Prisma.TransactionClient,
+  ): Promise<string> {
+    if (this.prisma.nextDocumentReference) {
+      return this.prisma.nextDocumentReference(prefix, modelCountFn, tx);
+    }
     const year = new Date().getFullYear();
     const count = await modelCountFn();
-    const rand = Math.floor(100 + Math.random() * 900);
-    return `${prefix}-${year}-${String(count + 1).padStart(4, '0')}-${rand}`;
+    return `${prefix}-${year}-${String(count + 1).padStart(4, '0')}`;
   }
 
   async detectDuplicates(email?: string | null, phone?: string | null, excludeLeadId?: string) {
@@ -386,12 +395,43 @@ export class CrmService {
       },
     });
 
-    this.realtime.broadcastEvent('crm:lead_created', {
-      id: lead.id,
-      reference: lead.reference,
-      fullName: lead.fullName,
-      priority: lead.priority,
-    });
+    this.realtime.broadcastEvent(
+      'crm:lead_created',
+      {
+        id: lead.id,
+        reference: lead.reference,
+        fullName: lead.fullName,
+        priority: lead.priority,
+      },
+      undefined,
+      ['crm:read'],
+    );
+
+    if (
+      this.outbox &&
+      input.sourceCode !== 'WEBSITE' &&
+      input.sourceCode !== 'FACEBOOK_LEAD_ADS'
+    ) {
+      await this.outbox
+        .enqueue({
+          aggregateType: 'Lead',
+          aggregateId: lead.id,
+          eventType: 'LEAD_CREATED',
+          idempotencyKey: `lead-created:${lead.id}`,
+          destination: 'NATIVE_AUTOMATION',
+          payload: {
+            leadId: lead.id,
+            reference: lead.reference,
+            fullName: lead.fullName,
+            email: lead.email,
+            phone: lead.phone,
+            companyName: lead.companyName,
+            participantCount: lead.participantCount,
+            source: input.sourceCode || 'CRM_LEAD',
+          },
+        })
+        .catch(() => null);
+    }
 
     return { lead, duplicatesDetected: duplicates.length };
   }
@@ -489,33 +529,65 @@ export class CrmService {
     if (!primary || !secondary) {
       throw new NotFoundException('Primary or secondary lead not found');
     }
+    if (secondary.status === LeadStatus.MERGED || primary.status === LeadStatus.MERGED) {
+      throw new BadRequestException('Cannot merge an already merged lead');
+    }
 
-    await this.prisma.$transaction([
-      this.prisma.activity.updateMany({
+    await this.prisma.$transaction(async (tx) => {
+      await tx.activity.updateMany({
         where: { leadId: secondary.id },
         data: { leadId: primary.id },
-      }),
-      this.prisma.task.updateMany({
+      });
+      await tx.task.updateMany({
         where: { leadId: secondary.id },
         data: { leadId: primary.id },
-      }),
-      this.prisma.note.updateMany({
+      });
+      await tx.note.updateMany({
         where: { leadId: secondary.id },
         data: { leadId: primary.id },
-      }),
-      this.prisma.emailThread.updateMany({
+      });
+      await tx.emailThread.updateMany({
         where: { leadId: secondary.id },
         data: { leadId: primary.id },
-      }),
-      this.prisma.whatsappConversation.updateMany({
+      });
+      await tx.whatsappConversation.updateMany({
         where: { leadId: secondary.id },
         data: { leadId: primary.id },
-      }),
-      this.prisma.quotation.updateMany({
+      });
+      await tx.quotation.updateMany({
         where: { leadId: secondary.id },
         data: { leadId: primary.id },
-      }),
-      this.prisma.lead.update({
+      });
+      await tx.opportunity.updateMany({
+        where: { leadId: secondary.id },
+        data: { leadId: primary.id },
+      });
+      await tx.followUpTask.updateMany({
+        where: { leadId: secondary.id },
+        data: { leadId: primary.id },
+      });
+      await tx.appointmentRequest.updateMany({
+        where: { leadId: secondary.id },
+        data: { leadId: primary.id },
+      });
+      await tx.acquisitionEvent.updateMany({
+        where: { leadId: secondary.id },
+        data: { leadId: primary.id },
+      });
+
+      const mergedEstimatedValue =
+        primary.estimatedValueMad || secondary.estimatedValueMad
+          ? Math.max(
+              Number(primary.estimatedValueMad ?? 0),
+              Number(secondary.estimatedValueMad ?? 0),
+            )
+          : null;
+      const mergedParticipants =
+        primary.participantCount || secondary.participantCount
+          ? Math.max(primary.participantCount ?? 0, secondary.participantCount ?? 0)
+          : null;
+
+      await tx.lead.update({
         where: { id: primary.id },
         data: {
           email: primary.email || secondary.email,
@@ -526,17 +598,19 @@ export class CrmService {
           customerId: primary.customerId || secondary.customerId,
           interestedCategoryId: primary.interestedCategoryId || secondary.interestedCategoryId,
           interestedProgrammeId: primary.interestedProgrammeId || secondary.interestedProgrammeId,
+          estimatedValueMad: mergedEstimatedValue,
+          participantCount: mergedParticipants,
           summaryNotes: [primary.summaryNotes, secondary.summaryNotes].filter(Boolean).join('\n---\n'),
         },
-      }),
-      this.prisma.lead.update({
+      });
+      await tx.lead.update({
         where: { id: secondary.id },
         data: {
           status: LeadStatus.MERGED,
           mergedIntoId: primary.id,
         },
-      }),
-      this.prisma.activity.create({
+      });
+      await tx.activity.create({
         data: {
           type: ActivityType.STATUS_CHANGE,
           summary: `Merged duplicate lead ${secondary.reference} into ${primary.reference}`,
@@ -544,8 +618,17 @@ export class CrmService {
           leadId: primary.id,
           customerId: primary.customerId,
         },
-      }),
-    ]);
+      });
+      await tx.auditLog.create({
+        data: {
+          actorUserId: actorUserId || null,
+          action: 'CRM_LEAD_MERGED',
+          entityType: 'Lead',
+          entityId: primary.id,
+          afterJson: { secondaryLeadId: secondary.id, secondaryRef: secondary.reference } as any,
+        },
+      });
+    });
 
     return this.getLeadById(primary.id);
   }
@@ -623,62 +706,70 @@ export class CrmService {
     });
     if (!lead) throw new NotFoundException('Lead not found');
 
-    let customer = lead.customer;
-    if (!customer) {
-      if (lead.companyId) {
-        customer = await this.prisma.customer.findUnique({ where: { companyId: lead.companyId } });
-      } else if (lead.contactId) {
-        customer = await this.prisma.customer.findUnique({ where: { contactId: lead.contactId } });
-      }
+    if (lead.status === LeadStatus.MERGED) {
+      throw new BadRequestException('Cannot convert a merged lead');
     }
 
-    if (!customer) {
-      const customerCode = await this.nextCode('CUS', () => this.prisma.customer.count());
-      customer = await this.prisma.customer.create({
+    const { customer, opportunity } = await this.prisma.$transaction(async (tx) => {
+      let cust = lead.customer;
+      if (!cust) {
+        if (lead.companyId) {
+          cust = await tx.customer.findUnique({ where: { companyId: lead.companyId } });
+        } else if (lead.contactId) {
+          cust = await tx.customer.findUnique({ where: { contactId: lead.contactId } });
+        }
+      }
+
+      if (!cust) {
+        const customerCode = await this.nextCode('CUS', () => tx.customer.count(), tx);
+        cust = await tx.customer.create({
+          data: {
+            customerCode,
+            customerType: lead.companyId ? 'COMPANY' : 'INDIVIDUAL',
+            lifecycleStage: 'ACTIVE',
+            companyId: lead.companyId,
+            contactId: lead.companyId ? null : lead.contactId,
+            displayName: lead.companyName || lead.fullName,
+            billingEmail: lead.email,
+            billingPhone: lead.phone,
+            accountManagerId: lead.ownerId,
+            originSource: 'CRM_CONVERSION',
+            lastInteractionAt: new Date(),
+          },
+        });
+      }
+
+      const oppRef = await this.nextCode('OPP', () => tx.opportunity.count(), tx);
+      const opp = await tx.opportunity.create({
         data: {
-          customerCode,
-          customerType: lead.companyId ? 'COMPANY' : 'INDIVIDUAL',
-          lifecycleStage: 'ACTIVE',
+          reference: oppRef,
+          title:
+            opts.opportunityTitle ||
+            `${lead.companyName || lead.fullName} - ${lead.interestedProgramme?.title || 'Formation'}`,
+          leadId: lead.id,
+          customerId: cust.id,
           companyId: lead.companyId,
-          contactId: lead.companyId ? null : lead.contactId,
-          displayName: lead.companyName || lead.fullName,
-          billingEmail: lead.email,
-          billingPhone: lead.phone,
-          accountManagerId: lead.ownerId,
-          originSource: 'CRM_CONVERSION',
-          lastInteractionAt: new Date(),
+          contactId: lead.contactId,
+          pipelineId: lead.pipelineId,
+          stageId: lead.stageId,
+          ownerId: lead.ownerId,
+          amountMad: opts.amountMad ?? (lead.estimatedValueMad ? Number(lead.estimatedValueMad) : 0),
+          probability: 60,
+          expectedCloseDate: opts.expectedCloseDate ? new Date(opts.expectedCloseDate) : null,
+          csfDossier: lead.csfInterest,
         },
       });
-    }
 
-    const oppRef = await this.nextCode('OPP', () => this.prisma.opportunity.count());
-    const opportunity = await this.prisma.opportunity.create({
-      data: {
-        reference: oppRef,
-        title:
-          opts.opportunityTitle ||
-          `${lead.companyName || lead.fullName} - ${lead.interestedProgramme?.title || 'Formation'}`,
-        leadId: lead.id,
-        customerId: customer.id,
-        companyId: lead.companyId,
-        contactId: lead.contactId,
-        pipelineId: lead.pipelineId,
-        stageId: lead.stageId,
-        ownerId: lead.ownerId,
-        amountMad: opts.amountMad ?? (lead.estimatedValueMad ? Number(lead.estimatedValueMad) : 0),
-        probability: 60,
-        expectedCloseDate: opts.expectedCloseDate ? new Date(opts.expectedCloseDate) : null,
-        csfDossier: lead.csfInterest,
-      },
-    });
+      await tx.lead.update({
+        where: { id: lead.id },
+        data: {
+          customerId: cust.id,
+          status: LeadStatus.QUALIFIED,
+          lastContactAt: new Date(),
+        },
+      });
 
-    await this.prisma.lead.update({
-      where: { id: lead.id },
-      data: {
-        customerId: customer.id,
-        status: LeadStatus.QUALIFIED,
-        lastContactAt: new Date(),
-      },
+      return { customer: cust, opportunity: opp };
     });
 
     // Propagate newly created canonical Customer to CustomerIdentity & lifecycle entities
@@ -735,6 +826,7 @@ export class CrmService {
     let registration = null;
     if (opts.sessionId) {
       registration = await this.prisma.$transaction(async (tx) => {
+        await tx.$executeRaw`SELECT id FROM "training_sessions" WHERE id = ${opts.sessionId}::uuid FOR UPDATE`;
         const session = await tx.trainingSession.findFirst({
           where: { id: opts.sessionId, deletedAt: null },
         });
@@ -782,7 +874,7 @@ export class CrmService {
           },
         });
         const isWaitlisted = activeCount >= session.capacity;
-        const regRef = await this.nextCode('REG', () => tx.registration.count());
+        const regRef = await this.nextCode('REG', () => tx.registration.count(), tx);
 
         return tx.registration.create({
           data: {
@@ -862,7 +954,11 @@ export class CrmService {
       take: 2000,
     });
     const header = 'reference,fullName,email,phone,companyName,city,country,source,category,priority,status,score,createdAt';
-    const escape = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const escape = (v: unknown) => {
+      const raw = String(v ?? '');
+      const neutralized = /^[=+\-@\t\r]/.test(raw.trimStart()) ? `'${raw}` : raw;
+      return `"${neutralized.replace(/"/g, '""')}"`;
+    };
     const rows = leads.map((l) =>
       [
         l.reference,

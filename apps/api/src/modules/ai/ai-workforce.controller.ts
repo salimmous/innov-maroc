@@ -22,7 +22,18 @@ import { SkillsRegistryService } from './skills-registry.service';
 import { CustomerMemoryService } from './customer-memory.service';
 import { AiEvaluationService } from './ai-evaluation.service';
 import { AiWorkforceService } from './ai-workforce.service';
-import { ExecuteWorkforceActionDto } from './dto/workforce.dto';
+import {
+  BindSkillDto,
+  CreateEvalCaseDto,
+  CreateSkillDto,
+  ExecuteWorkforceActionDto,
+  PolicyInspectDto,
+  PublishInstructionsDto,
+  PublishSkillVersionDto,
+  RecordCustomerMemoryDto,
+  RunEvalSuiteDto,
+  UpsertGatewayPolicyDto,
+} from './dto/workforce.dto';
 
 @ApiTags('AI Workforce, Skills Registry, Model Gateway & Evaluations')
 @ApiBearerAuth()
@@ -38,6 +49,17 @@ export class AiWorkforceController {
     private readonly policyGuard: AiPolicyGuardService,
   ) {}
 
+  private hasPrivilegeOrPerm(user: AuthenticatedUser, perms: string[]): boolean {
+    if (
+      user.roles.includes('SUPER_ADMIN') ||
+      user.roles.includes('COMPANY_OWNER') ||
+      user.permissions.includes('ai_agents:manage')
+    ) {
+      return true;
+    }
+    return perms.some((p) => user.permissions.includes(p));
+  }
+
   @Get('workforce/agents')
   @RequirePermissions('ai_agents:read')
   @ApiOperation({ summary: 'List autonomous AI workforce agents with mission, versioned prompts, skills, schemas, and limits' })
@@ -52,20 +74,28 @@ export class AiWorkforceController {
     @Body() body: ExecuteWorkforceActionDto,
     @CurrentUser() user: AuthenticatedUser,
   ) {
-    const isAdmin =
-      user.roles.includes('SUPER_ADMIN') ||
-      user.roles.includes('COMPANY_OWNER') ||
-      user.permissions.includes('ai_agents:manage');
-    if (
-      (body.agentSlug === 'ceo-intelligence-agent' ||
-        body.actionKey === 'generate_executive_brief') &&
-      !isAdmin &&
-      !user.permissions.includes('finance:read')
-    ) {
+    const requiredPerms = this.policyGuard.getRequiredPermissionsForAgent(
+      body.agentSlug,
+      body.actionKey,
+    );
+    if (requiredPerms && !this.hasPrivilegeOrPerm(user, requiredPerms)) {
       throw new ForbiddenException(
-        'Executive intelligence briefing requires finance:read or ai_agents:manage permission',
+        `Agent '${body.agentSlug}' / action '${body.actionKey}' requires one of permissions: ${requiredPerms.join(', ')}`,
       );
     }
+    if (
+      body.actionKey === 'create_internal_task' &&
+      !this.hasPrivilegeOrPerm(user, ['tasks:write'])
+    ) {
+      throw new ForbiddenException('create_internal_task requires tasks:write permission');
+    }
+    if (
+      body.actionKey === 'write_customer_memory' &&
+      !this.hasPrivilegeOrPerm(user, ['crm:write', 'communications:send'])
+    ) {
+      throw new ForbiddenException('write_customer_memory requires crm:write or communications:send');
+    }
+
     return this.workforce.executeWorkforceAction({
       agentSlug: body.agentSlug,
       actionKey: body.actionKey,
@@ -81,7 +111,7 @@ export class AiWorkforceController {
   @ApiOperation({ summary: 'Publish a new immutable version of an AI agent system instructions' })
   publishInstructions(
     @Param('id') id: string,
-    @Body() body: { systemPrompt: string; changeNotes?: string },
+    @Body() body: PublishInstructionsDto,
     @CurrentUser() user: AuthenticatedUser,
   ) {
     return this.workforce.publishAgentInstructionVersion(id, body, user.id);
@@ -97,14 +127,14 @@ export class AiWorkforceController {
   @Post('skills')
   @RequirePermissions('ai_agents:manage')
   @ApiOperation({ summary: 'Register a new reusable AI skill with version 1 schema and policy guards' })
-  createSkill(@Body() body: any) {
+  createSkill(@Body() body: CreateSkillDto) {
     return this.skills.createSkill(body);
   }
 
   @Post('skills/:id/versions')
   @RequirePermissions('ai_agents:manage')
   @ApiOperation({ summary: 'Publish a new version of an existing skill in the Skills Registry' })
-  publishSkillVersion(@Param('id') id: string, @Body() body: any) {
+  publishSkillVersion(@Param('id') id: string, @Body() body: PublishSkillVersionDto) {
     return this.skills.publishSkillVersion(id, body);
   }
 
@@ -114,7 +144,7 @@ export class AiWorkforceController {
   bindSkill(
     @Param('agentId') agentId: string,
     @Param('skillId') skillId: string,
-    @Body() body: { pinnedVersion?: number },
+    @Body() body: BindSkillDto,
   ) {
     return this.skills.bindSkillToAgent(agentId, skillId, body?.pinnedVersion);
   }
@@ -129,8 +159,8 @@ export class AiWorkforceController {
   @Post('gateway/policies')
   @RequirePermissions('ai_agents:manage')
   @ApiOperation({ summary: 'Configure a task-based dynamic model routing policy and fallback chain' })
-  upsertGatewayPolicy(@Body() body: any) {
-    return this.gateway.upsertRoutePolicy(body);
+  upsertGatewayPolicy(@Body() body: UpsertGatewayPolicyDto) {
+    return this.gateway.upsertRoutePolicy(body as any);
   }
 
   @Get('gateway/telemetry')
@@ -144,17 +174,21 @@ export class AiWorkforceController {
   @RequirePermissions('ai_agents:read')
   @ApiOperation({ summary: 'List isolated Customer Conversation Memory entries (separate from Company Knowledge)' })
   listCustomerMemory(
+    @CurrentUser() user: AuthenticatedUser,
     @Query('customerId') customerId?: string,
     @Query('identityId') identityId?: string,
     @Query('language') language?: LanguageCode,
   ) {
+    if (!this.hasPrivilegeOrPerm(user, ['crm:read', 'communications:read'])) {
+      throw new ForbiddenException('Customer memory access requires crm:read or communications:read');
+    }
     return this.memory.listEntries({ customerId, identityId, language });
   }
 
   @Post('memory')
   @RequirePermissions('ai_agents:manage')
   @ApiOperation({ summary: 'Record a sanitized Customer Conversation Memory entry with language tagging' })
-  recordCustomerMemory(@Body() body: any) {
+  recordCustomerMemory(@Body() body: RecordCustomerMemoryDto) {
     return this.memory.recordMemory(body);
   }
 
@@ -171,8 +205,12 @@ export class AiWorkforceController {
   @Post('evaluations/cases')
   @RequirePermissions('ai_agents:manage')
   @ApiOperation({ summary: 'Create or update an AI evaluation test case' })
-  upsertEvalCase(@Body() body: any) {
-    return this.evaluations.createCase(body);
+  upsertEvalCase(@Body() body: CreateEvalCaseDto) {
+    return this.evaluations.createCase({
+      ...body,
+      language: body.language || LanguageCode.FR,
+      expectedJson: body.expectedJson || {},
+    });
   }
 
   @Get('evaluations/runs')
@@ -186,20 +224,21 @@ export class AiWorkforceController {
   @RequirePermissions('ai_agents:manage')
   @ApiOperation({ summary: 'Execute the automated 5-language and prompt-injection AI evaluation suite' })
   runEvaluations(
-    @Body() body: { agentSlug?: string; language?: LanguageCode },
+    @Body() body: RunEvalSuiteDto,
     @CurrentUser() user: AuthenticatedUser,
   ) {
     return this.evaluations.runSuite(this.workforce, {
       agentSlug: body?.agentSlug,
       language: body?.language,
       triggeredByUserId: user.id,
+      dryRun: body?.dryRun,
     });
   }
 
   @Post('policy/inspect')
   @RequirePermissions('ai_agents:read')
   @ApiOperation({ summary: 'Inspect text for 5-language detection, prompt injection risk, and commercial commitments' })
-  inspectPolicy(@Body() body: { text: string }) {
+  inspectPolicy(@Body() body: PolicyInspectDto) {
     const text = body?.text || '';
     return {
       detectedLanguage: this.policyGuard.detectLanguage(text),

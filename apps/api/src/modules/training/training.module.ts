@@ -20,6 +20,15 @@ import {
   RequirePermissions,
 } from '../../common/decorators/auth.decorators';
 import { JwtAuthGuard, PermissionsGuard } from '../../common/guards/rbac.guards';
+import {
+  CreateProgrammeDto,
+  CreateSessionDto,
+  CreateTrainerDto,
+  RecordAttendanceDto,
+  RegisterParticipantDto,
+  SubmitEvaluationDto,
+  UpdateProgrammeDto,
+} from './dto/training.dto';
 
 @ApiTags('Training ERP')
 @ApiBearerAuth()
@@ -50,13 +59,13 @@ export class TrainingController {
 
   @Post('programmes')
   @RequirePermissions('training:write')
-  createProgramme(@Body() body: Record<string, any>) {
-    return this.trainingService.createProgramme(body as any);
+  createProgramme(@Body() body: CreateProgrammeDto) {
+    return this.trainingService.createProgramme(body);
   }
 
   @Patch('programmes/:id')
   @RequirePermissions('training:write')
-  updateProgramme(@Param('id') id: string, @Body() body: Record<string, any>) {
+  updateProgramme(@Param('id') id: string, @Body() body: UpdateProgrammeDto) {
     return this.trainingService.updateProgramme(id, body);
   }
 
@@ -68,8 +77,8 @@ export class TrainingController {
 
   @Post('trainers')
   @RequirePermissions('training:write')
-  createTrainer(@Body() body: Record<string, any>) {
-    return this.trainingService.createTrainer(body as any);
+  createTrainer(@Body() body: CreateTrainerDto) {
+    return this.trainingService.createTrainer(body);
   }
 
   @Get('locations')
@@ -92,8 +101,8 @@ export class TrainingController {
 
   @Post('sessions')
   @RequirePermissions('training:write')
-  createSession(@Body() body: Record<string, any>) {
-    return this.trainingService.createSession(body as any);
+  createSession(@Body() body: CreateSessionDto) {
+    return this.trainingService.createSession(body);
   }
 
   @Get('registrations')
@@ -105,8 +114,8 @@ export class TrainingController {
   @Post('registrations')
   @RequirePermissions('training:write')
   @ApiOperation({ summary: 'Register participant onto session with automatic waiting list management' })
-  register(@Body() body: Record<string, any>) {
-    return this.trainingService.registerParticipant(body as any);
+  register(@Body() body: RegisterParticipantDto) {
+    return this.trainingService.registerParticipant(body);
   }
 
   @Get('attendance')
@@ -118,10 +127,10 @@ export class TrainingController {
   @Post('attendance')
   @RequirePermissions('training:write')
   recordAttendance(
-    @Body() body: Record<string, any>,
+    @Body() body: RecordAttendanceDto,
     @CurrentUser() user: AuthenticatedUser,
   ) {
-    return this.trainingService.recordAttendance(body as any, user.id);
+    return this.trainingService.recordAttendance(body, user.id);
   }
 
   @Get('certificates')
@@ -155,8 +164,8 @@ export class TrainingController {
 
   @Post('evaluations')
   @RequirePermissions('training:write')
-  submitEvaluation(@Body() body: Record<string, any>) {
-    return this.trainingService.submitEvaluation(body as any);
+  submitEvaluation(@Body() body: SubmitEvaluationDto) {
+    return this.trainingService.submitEvaluation(body);
   }
 
   @Get('evaluations')

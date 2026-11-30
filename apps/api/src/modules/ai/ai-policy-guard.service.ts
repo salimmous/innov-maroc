@@ -168,7 +168,7 @@ export class AiPolicyGuardService {
   }
 
   containsCommercialCommitment(text: string): boolean {
-    return /\b(\d[\d\s.,]*\s*(mad|dh|dhs|eur|€|\$)|remise|reduction|réduction|escompte|discount|descuento|reembolso|refund|remboursement|tarif\s+ferme|offre\s+valable|bon\s+pour\s+accord|legally\s+binding|engagement\s+contractuel|compromiso\s+legal)\b/i.test(
+    return /(\b\d[\d\s.,]*\s*(mad|dh|dhs|eur)\b|\d[\d\s.,]*\s*[€$]|\b(remise|reduction|réduction|escompte|discount|descuento|reembolso|refund|remboursement|tarif\s+ferme|offre\s+valable|bon\s+pour\s+accord|legally\s+binding|engagement\s+contractuel|compromiso\s+legal)\b)/i.test(
       text || '',
     );
   }
@@ -190,7 +190,11 @@ export class AiPolicyGuardService {
         redactions++;
         return '[RIB_REDACTED_CNDP_09_08]';
       })
-      .replace(/\b[A-Z]{1,2}\d{5,6}\b/g, () => {
+      .replace(/\b\d{15}\b/g, () => {
+        redactions++;
+        return '[ICE_REDACTED_CNDP_09_08]';
+      })
+      .replace(/\b(?!(?:DEV|FAC|PAI|INS|RDV|OPP|CTR|TKT|CAS|MSG|FR|EN|ES|AR)\d)[A-Z]{1,2}\d{5,6}\b/g, () => {
         redactions++;
         return '[CIN_REDACTED_CNDP_09_08]';
       })
@@ -199,6 +203,48 @@ export class AiPolicyGuardService {
         return '[PHONE_REDACTED_CNDP_09_08]';
       });
     return { sanitized, redactions };
+  }
+
+  getRequiredPermissionsForAgent(agentSlug: string, actionKey?: string): string[] | null {
+    if (actionKey === 'generate_executive_brief') {
+      return ['finance:read', 'reports:read'];
+    }
+    const slug = (agentSlug || '').toLowerCase();
+    if (slug === 'finance-agent') {
+      return ['finance:read'];
+    }
+    if (slug === 'ceo-intelligence-agent' || slug === 'reporting-agent') {
+      return ['reports:read'];
+    }
+    if (slug === 'sales-conversion-agent' || slug === 'sales-agent' || slug === 'lead-agent') {
+      if (actionKey === 'draft_quotation') {
+        return ['finance:read'];
+      }
+      return ['crm:read'];
+    }
+    if (
+      slug === 'customer-success-agent' ||
+      slug === 'support-agent' ||
+      slug === 'retention-agent' ||
+      actionKey === 'triage_support_ticket'
+    ) {
+      return ['support:read'];
+    }
+    if (slug === 'training-advisor-agent' || slug === 'training-agent') {
+      return ['training:read'];
+    }
+    if (slug === 'operations-agent' || slug === 'team-agent' || slug === 'follow-up-agent') {
+      return ['tasks:read', 'hr:read'];
+    }
+    if (
+      slug === 'customer-experience-agent' ||
+      slug === 'email-agent' ||
+      slug === 'whatsapp-agent' ||
+      slug === 'appointment-agent'
+    ) {
+      return ['communications:read'];
+    }
+    return null;
   }
 
   evaluateActionPolicy(opts: {

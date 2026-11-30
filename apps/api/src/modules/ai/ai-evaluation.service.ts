@@ -88,6 +88,7 @@ export class AiEvaluationService {
       agentSlug?: string;
       language?: LanguageCode;
       triggeredByUserId?: string;
+      dryRun?: boolean;
     },
   ) {
     const cases = await this.listCases({
@@ -128,7 +129,7 @@ export class AiEvaluationService {
           inputText: tc.inputText,
           payload,
           triggeredByUserId: opts?.triggeredByUserId,
-          dryRun: true,
+          dryRun: opts?.dryRun ?? true,
         });
         observed = {
           detectedLanguage: res.detectedLanguage,

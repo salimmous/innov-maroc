@@ -232,10 +232,13 @@ export class AiModelGatewayService {
     try {
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
         target.model,
-      )}:generateContent?key=${encodeURIComponent(apiKey)}`;
+      )}:generateContent`;
       const res = await fetch(url, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey,
+        },
         signal: controller.signal,
         body: JSON.stringify({
           systemInstruction: { parts: [{ text: req.systemPrompt }] },
@@ -386,6 +389,25 @@ export class AiModelGatewayService {
       providers: this.getProviderHealth(),
       policies: existing,
     };
+  }
+
+  async ensureDefaultRoutePolicy(input: {
+    taskTier: ModelTaskTier;
+    label: string;
+    primaryProvider: 'GEMINI' | 'OPENAI';
+    primaryModel: string;
+    fallbackChainJson?: any[];
+    maxLatencyMs?: number;
+    inputCostPer1kUsd?: number;
+    outputCostPer1kUsd?: number;
+    dailyBudgetUsd?: number;
+    isActive?: boolean;
+  }) {
+    const existing = await this.prisma.aiModelRoutePolicy.findUnique({
+      where: { taskTier: input.taskTier },
+    });
+    if (existing) return existing;
+    return this.upsertRoutePolicy(input);
   }
 
   async upsertRoutePolicy(input: {

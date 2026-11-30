@@ -18,6 +18,20 @@ import {
   RequirePermissions,
 } from '../../common/decorators/auth.decorators';
 import { JwtAuthGuard, PermissionsGuard } from '../../common/guards/rbac.guards';
+import {
+  AddCrmNoteDto,
+  BulkLeadsDto,
+  ConvertLeadDto,
+  CreateCompanyDto,
+  CreateContactDto,
+  CreateLeadDto,
+  CreateOpportunityDto,
+  CreateTagDto,
+  ImportCsvDto,
+  LogCallDto,
+  MergeLeadDto,
+  UpdateLeadDto,
+} from './dto/crm.dto';
 
 @ApiTags('CRM')
 @ApiBearerAuth()
@@ -64,8 +78,8 @@ export class CrmController {
   @Post('leads')
   @RequirePermissions('crm:write')
   @ApiOperation({ summary: 'Create a new lead with duplicate check, scoring, and contact matching' })
-  createLead(@Body() body: Record<string, any>, @CurrentUser() user: AuthenticatedUser) {
-    return this.crmService.createLead(body as any, user.id);
+  createLead(@Body() body: CreateLeadDto, @CurrentUser() user: AuthenticatedUser) {
+    return this.crmService.createLead(body, user.id);
   }
 
   @Patch('leads/:id')
@@ -73,7 +87,7 @@ export class CrmController {
   @ApiOperation({ summary: 'Update lead fields, stage, owner, or follow-up date' })
   updateLead(
     @Param('id') id: string,
-    @Body() body: Record<string, any>,
+    @Body() body: UpdateLeadDto,
     @CurrentUser() user: AuthenticatedUser,
   ) {
     return this.crmService.updateLead(id, body, user.id);
@@ -84,7 +98,7 @@ export class CrmController {
   @ApiOperation({ summary: 'Merge duplicate secondary lead into primary lead preserving history' })
   mergeLeads(
     @Param('id') primaryId: string,
-    @Body() body: { secondaryLeadId: string },
+    @Body() body: MergeLeadDto,
     @CurrentUser() user: AuthenticatedUser,
   ) {
     return this.crmService.mergeLeads(primaryId, body.secondaryLeadId, user.id);
@@ -93,8 +107,8 @@ export class CrmController {
   @Post('leads/bulk')
   @RequirePermissions('crm:write')
   @ApiOperation({ summary: 'Perform bulk assignment, stage move, priority change, or tagging' })
-  bulkLeads(@Body() body: Record<string, any>, @CurrentUser() user: AuthenticatedUser) {
-    return this.crmService.bulkUpdateLeads(body as any, user.id);
+  bulkLeads(@Body() body: BulkLeadsDto, @CurrentUser() user: AuthenticatedUser) {
+    return this.crmService.bulkUpdateLeads(body, user.id);
   }
 
   @Post('leads/:id/convert')
@@ -102,7 +116,7 @@ export class CrmController {
   @ApiOperation({ summary: 'Convert lead into unified Customer, Opportunity, and optional Session Registration' })
   convertLead(
     @Param('id') id: string,
-    @Body() body: Record<string, any>,
+    @Body() body: ConvertLeadDto,
     @CurrentUser() user: AuthenticatedUser,
   ) {
     return this.crmService.convertLeadToCustomerAndOpportunity(id, body, user.id);
@@ -111,7 +125,7 @@ export class CrmController {
   @Post('leads/import-csv')
   @RequirePermissions('crm:write')
   @ApiOperation({ summary: 'Import leads from CSV payload with automatic deduplication' })
-  importCsv(@Body() body: { csv: string }, @CurrentUser() user: AuthenticatedUser) {
+  importCsv(@Body() body: ImportCsvDto, @CurrentUser() user: AuthenticatedUser) {
     return this.crmService.importLeadsCsv(body.csv, user.id);
   }
 
@@ -123,8 +137,8 @@ export class CrmController {
 
   @Post('contacts')
   @RequirePermissions('crm:write')
-  createContact(@Body() body: Record<string, any>) {
-    return this.crmService.createContact(body as any);
+  createContact(@Body() body: CreateContactDto) {
+    return this.crmService.createContact(body);
   }
 
   @Get('companies')
@@ -135,8 +149,8 @@ export class CrmController {
 
   @Post('companies')
   @RequirePermissions('crm:write')
-  createCompany(@Body() body: Record<string, any>) {
-    return this.crmService.createCompany(body as any);
+  createCompany(@Body() body: CreateCompanyDto) {
+    return this.crmService.createCompany(body);
   }
 
   @Get('customers')
@@ -183,10 +197,10 @@ export class CrmController {
   @Post('opportunities')
   @RequirePermissions('crm:write')
   createOpportunity(
-    @Body() body: Record<string, any>,
+    @Body() body: CreateOpportunityDto,
     @CurrentUser() user: AuthenticatedUser,
   ) {
-    return this.crmService.createOpportunity(body as any, user.id);
+    return this.crmService.createOpportunity(body, user.id);
   }
 
   @Get('calls')
@@ -198,21 +212,21 @@ export class CrmController {
   @Post('calls')
   @RequirePermissions('crm:write')
   logCall(
-    @Body() body: Record<string, any>,
+    @Body() body: LogCallDto,
     @CurrentUser() user: AuthenticatedUser,
   ) {
-    return this.crmService.logCallOrMeeting(body as any, user.id);
+    return this.crmService.logCallOrMeeting(body, user.id);
   }
 
   @Post('notes')
   @RequirePermissions('crm:write')
-  addNote(@Body() body: Record<string, any>, @CurrentUser() user: AuthenticatedUser) {
-    return this.crmService.addNote(body as any, user.id);
+  addNote(@Body() body: AddCrmNoteDto, @CurrentUser() user: AuthenticatedUser) {
+    return this.crmService.addNote(body, user.id);
   }
 
   @Post('tags')
   @RequirePermissions('crm:write')
-  createTag(@Body() body: { name: string; colorToken?: string }) {
+  createTag(@Body() body: CreateTagDto) {
     return this.crmService.createTag(body.name, body.colorToken);
   }
 

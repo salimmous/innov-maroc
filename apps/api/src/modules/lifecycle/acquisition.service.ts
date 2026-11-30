@@ -34,6 +34,7 @@ import {
 @Injectable()
 export class AcquisitionService implements OnModuleInit {
   private readonly logger = new Logger(AcquisitionService.name);
+  private readonly usedCaptchaNonces = new Map<string, number>();
 
   constructor(
     private readonly prisma: PrismaService,
@@ -61,20 +62,43 @@ export class AcquisitionService implements OnModuleInit {
   }
 
   private async nextCode(prefix: string, countFn: () => Promise<number>): Promise<string> {
-    const year = new Date().getFullYear();
-    const count = await countFn();
-    const rand = Math.floor(100 + Math.random() * 900);
-    return `${prefix}-${year}-${String(count + 1).padStart(4, '0')}-${rand}`;
+    return this.prisma.nextDocumentReference(prefix, countFn);
+  }
+
+  issueCaptchaChallenge(): {
+    challengeText: string;
+    nonce: string;
+    expiresAt: string;
+    signature: string;
+  } {
+    const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    let challengeText = '';
+    for (let i = 0; i < 6; i++) {
+      challengeText += alphabet[Math.floor(Math.random() * alphabet.length)];
+    }
+    const nonce = this.crypto.sha256(`${Date.now()}:${Math.random()}`).slice(0, 16);
+    const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+    const secret =
+      this.config.get<string>('CAPTCHA_CHALLENGE_SECRET') ||
+      this.config.get<string>('WEBSITE_WEBHOOK_SECRET') ||
+      'dev-first-party-captcha-secret';
+    const signature = this.crypto.hmacSha256Hex(
+      secret,
+      `${challengeText}:${nonce}:${expiresAt}`,
+    );
+    return { challengeText, nonce, expiresAt, signature };
   }
 
   /**
    * Server-side anti-bot honeypot + CAPTCHA verification.
-   * Supports Cloudflare Turnstile, Google reCAPTCHA, or HMAC-signed first-party challenge token.
+   * Supports Cloudflare Turnstile, Google reCAPTCHA, or single-use expiring HMAC challenge token.
    */
   async verifyServerSideCaptcha(input: {
     captcha?: string;
     captchaToken?: string;
     captchaSignature?: string;
+    captchaNonce?: string;
+    captchaExpiresAt?: string;
     website?: string;
     company_fax?: string;
   }): Promise<{ verified: boolean; mode: string }> {
@@ -121,8 +145,31 @@ export class AcquisitionService implements OnModuleInit {
       if (!input.captchaSignature) {
         throw new BadRequestException('Missing first-party CAPTCHA challenge signature');
       }
-      const expected = this.crypto.hmacSha256Hex(captchaHmacSecret, token.toUpperCase());
-      if (!this.crypto.safeCompare(input.captchaSignature, expected)) {
+      if (input.captchaNonce && input.captchaExpiresAt) {
+        const expMs = new Date(input.captchaExpiresAt).getTime();
+        if (Number.isNaN(expMs) || expMs < Date.now()) {
+          throw new BadRequestException('CAPTCHA challenge expired');
+        }
+        const now = Date.now();
+        for (const [k, exp] of this.usedCaptchaNonces.entries()) {
+          if (exp < now) this.usedCaptchaNonces.delete(k);
+        }
+        if (this.usedCaptchaNonces.has(input.captchaNonce)) {
+          throw new BadRequestException('CAPTCHA challenge already consumed (replay rejected)');
+        }
+        const expected = this.crypto.hmacSha256Hex(
+          captchaHmacSecret,
+          `${token.toUpperCase()}:${input.captchaNonce}:${input.captchaExpiresAt}`,
+        );
+        if (!this.crypto.safeCompare(input.captchaSignature, expected)) {
+          throw new BadRequestException('Invalid first-party CAPTCHA challenge signature');
+        }
+        this.usedCaptchaNonces.set(input.captchaNonce, expMs);
+        return { verified: true, mode: 'FIRST_PARTY_HMAC_SINGLE_USE' };
+      }
+
+      const expectedLegacy = this.crypto.hmacSha256Hex(captchaHmacSecret, token.toUpperCase());
+      if (!this.crypto.safeCompare(input.captchaSignature, expectedLegacy)) {
         throw new BadRequestException('Invalid first-party CAPTCHA challenge signature');
       }
       return { verified: true, mode: 'FIRST_PARTY_HMAC' };
@@ -875,20 +922,6 @@ export class AcquisitionService implements OnModuleInit {
         description: `Client existant: ${isExistingCustomer ? 'Oui' : 'Non'}. Proposition de creneau prete.`,
       });
 
-      await this.automations.triggerEvent(
-        AutomationTriggerType.APPOINTMENT_REQUEST,
-        acqEvent.idempotencyKey,
-        {
-          appointmentRequestId: appointmentReq.id,
-          leadId,
-          customerId: resolved.customerId,
-          companyName,
-          email,
-          phone,
-          serviceType: detectedServiceType,
-        },
-      );
-
       const updatedEvent = await this.prisma.acquisitionEvent.update({
         where: { id: acqEvent.id },
         data: {
@@ -901,6 +934,25 @@ export class AcquisitionService implements OnModuleInit {
           processedAt: new Date(),
         },
       });
+
+      this.automations
+        .triggerEvent(
+          AutomationTriggerType.APPOINTMENT_REQUEST,
+          acqEvent.idempotencyKey,
+          {
+            appointmentRequestId: appointmentReq.id,
+            leadId,
+            customerId: resolved.customerId,
+            companyName,
+            email,
+            phone,
+            serviceType: detectedServiceType,
+          },
+          { trustedSystem: true },
+        )
+        .catch((err) => {
+          this.logger.warn(`Post-capture APPOINTMENT_REQUEST trigger deferred/failed: ${(err as Error).message}`);
+        });
 
       return {
         deduplicated: false,

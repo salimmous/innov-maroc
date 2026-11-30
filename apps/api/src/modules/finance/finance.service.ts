@@ -2,9 +2,11 @@ import {
   BadRequestException,
   ForbiddenException,
   Injectable,
+  Logger,
   NotFoundException,
   Optional,
 } from '@nestjs/common';
+import { Cron, CronExpression } from '@nestjs/schedule';
 import {
   ActivityType,
   AutomationTriggerType,
@@ -22,6 +24,7 @@ import { PrismaService } from '../../common/prisma/prisma.service';
 import { buildPaginationMeta } from '../../common/dto/pagination.dto';
 import { FollowUpService, IdentityService } from '../lifecycle/lifecycle.module';
 import { AutomationsService } from '../automations/automations.module';
+import { OutboxService } from '../jobs/jobs.module';
 
 export interface LineItemInput {
   programmeId?: string;
@@ -33,12 +36,85 @@ export interface LineItemInput {
 
 @Injectable()
 export class FinanceService {
+  private readonly logger = new Logger(FinanceService.name);
+  private isSweepingOverdue = false;
+
   constructor(
     private readonly prisma: PrismaService,
     @Optional() private readonly followUpService?: FollowUpService,
     @Optional() private readonly identityService?: IdentityService,
     @Optional() private readonly automations?: AutomationsService,
+    @Optional() private readonly outbox?: OutboxService,
   ) {}
+
+  @Cron(CronExpression.EVERY_HOUR)
+  async sweepOverdueInvoices(): Promise<{ markedOverdue: number }> {
+    if (this.isSweepingOverdue) return { markedOverdue: 0 };
+    this.isSweepingOverdue = true;
+    try {
+      const now = new Date();
+      const dueInvoices = await this.prisma.invoice.findMany({
+        where: {
+          deletedAt: null,
+          invoiceType: InvoiceType.INVOICE,
+          status: { in: [InvoiceStatus.ISSUED, InvoiceStatus.SENT, InvoiceStatus.PARTIALLY_PAID] },
+          dueDate: { lt: now },
+          balanceDueMad: { gt: 0 },
+        },
+        select: {
+          id: true,
+          reference: true,
+          customerId: true,
+          balanceDueMad: true,
+          dueDate: true,
+          assignedEmployeeId: true,
+        },
+        take: 100,
+      });
+
+      if (dueInvoices.length === 0) return { markedOverdue: 0 };
+      const dayKey = now.toISOString().slice(0, 10);
+      let markedOverdue = 0;
+
+      for (const inv of dueInvoices) {
+        const res = await this.prisma.$transaction(async (tx) => {
+          const updated = await tx.invoice.updateMany({
+            where: {
+              id: inv.id,
+              status: { in: [InvoiceStatus.ISSUED, InvoiceStatus.SENT, InvoiceStatus.PARTIALLY_PAID] },
+            },
+            data: { status: InvoiceStatus.OVERDUE },
+          });
+          if (updated.count === 0) return false;
+          if (this.outbox) {
+            await this.outbox.enqueue(
+              {
+                aggregateType: 'Invoice',
+                aggregateId: inv.id,
+                eventType: 'INVOICE_OVERDUE',
+                idempotencyKey: `invoice-overdue:${inv.id}:${dayKey}`,
+                destination: 'NATIVE_AUTOMATION',
+                payload: {
+                  invoiceId: inv.id,
+                  reference: inv.reference,
+                  customerId: inv.customerId,
+                  balanceDueMad: Number(inv.balanceDueMad),
+                  dueDate: inv.dueDate.toISOString(),
+                  ownerId: inv.assignedEmployeeId,
+                },
+              },
+              tx,
+            );
+          }
+          return true;
+        });
+        if (res) markedOverdue++;
+      }
+      return { markedOverdue };
+    } finally {
+      this.isSweepingOverdue = false;
+    }
+  }
 
   private async handleQuotationLifecycleTransition(
     quotation: {
@@ -95,7 +171,9 @@ export class FinanceService {
             },
           });
         } else {
-          const oppRef = `OPP-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`;
+          const oppRef = await this.prisma.nextDocumentReference('OPP', () =>
+            this.prisma.opportunity.count(),
+          );
           const createdOpp = await this.prisma.opportunity.create({
             data: {
               reference: oppRef,
@@ -150,6 +228,7 @@ export class FinanceService {
             totalTtc: Number(quotation.totalTtc),
             ownerId: quotation.assignedEmployeeId || customer.accountManagerId || actorUserId,
           },
+          { trustedSystem: true, actorUserId },
         );
       }
     } else if (
@@ -527,65 +606,73 @@ export class FinanceService {
       Number(taxCfg.ratePercent),
       Number(input.discountAmount ?? 0),
     );
-    const count = await this.prisma.quotation.count();
-    const reference = `DEV-${new Date().getFullYear()}-${String(count + 1).padStart(4, '0')}`;
     const validUntil = input.validUntil
       ? new Date(input.validUntil)
       : new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
 
+    const hasDiscount =
+      totals.discountAmount > 0 || input.items.some((i) => Number(i.discountPercent ?? 0) > 0);
     const initialStatus = input.saveAsDraft
       ? QuotationStatus.DRAFT
       : QuotationStatus.PENDING_APPROVAL;
 
-    const quotation = await this.prisma.quotation.create({
-      data: {
-        reference,
-        quotationType: input.quotationType || QuotationType.QUOTATION,
-        customerId: customer.id,
-        companyId: input.companyId || customer.companyId || null,
-        contactId: input.contactId || customer.contactId || null,
-        leadId: input.leadId || null,
-        opportunityId: input.opportunityId || null,
-        relatedProgrammeId:
-          input.relatedProgrammeId || input.items[0]?.programmeId || null,
-        relatedSessionId: input.relatedSessionId || null,
-        assignedEmployeeId: input.assignedEmployeeId || actorUserId || null,
-        taxConfigId: taxCfg.id,
-        validUntil,
-        subtotalHt: totals.subtotalHt,
-        discountAmount: totals.discountAmount,
-        taxRatePercent: totals.taxRatePercent,
-        taxAmount: totals.taxAmount,
-        totalTtc: totals.totalTtc,
-        csfMention: Boolean(input.csfMention),
-        status: initialStatus,
-        notes: input.notes || '',
-        terms:
-          input.terms ||
-          'Inscription definitive a reception du bon de commande cachete ou virement bancaire.',
-        items: { create: totals.computedItems },
-      },
-      include: {
-        items: true,
-        customer: true,
-        company: true,
-        taxConfig: true,
-        assignedEmployee: { select: { id: true, firstName: true, lastName: true } },
-      },
-    });
+    return this.prisma.$transaction(async (tx) => {
+      const reference = await this.prisma.nextDocumentReference(
+        'DEV',
+        () => tx.quotation.count(),
+        tx,
+      );
 
-    await this.prisma.activity.create({
-      data: {
-        type: ActivityType.QUOTATION_CREATED,
-        summary: `Devis ${quotation.reference} cree (${quotation.totalTtc} MAD TTC, statut ${quotation.status})`,
-        actorUserId: actorUserId || null,
-        customerId: quotation.customerId,
-        companyId: quotation.companyId,
-        leadId: quotation.leadId,
-      },
-    });
+      const quotation = await tx.quotation.create({
+        data: {
+          reference,
+          quotationType: input.quotationType || QuotationType.QUOTATION,
+          customerId: customer.id,
+          companyId: input.companyId || customer.companyId || null,
+          contactId: input.contactId || customer.contactId || null,
+          leadId: input.leadId || null,
+          opportunityId: input.opportunityId || null,
+          relatedProgrammeId:
+            input.relatedProgrammeId || input.items[0]?.programmeId || null,
+          relatedSessionId: input.relatedSessionId || null,
+          assignedEmployeeId: input.assignedEmployeeId || actorUserId || null,
+          taxConfigId: taxCfg.id,
+          validUntil,
+          subtotalHt: totals.subtotalHt,
+          discountAmount: totals.discountAmount,
+          taxRatePercent: totals.taxRatePercent,
+          taxAmount: totals.taxAmount,
+          totalTtc: totals.totalTtc,
+          csfMention: Boolean(input.csfMention),
+          status: initialStatus,
+          notes: input.notes || '',
+          terms:
+            input.terms ||
+            'Inscription definitive a reception du bon de commande cachete ou virement bancaire.',
+          items: { create: totals.computedItems },
+        },
+        include: {
+          items: true,
+          customer: true,
+          company: true,
+          taxConfig: true,
+          assignedEmployee: { select: { id: true, firstName: true, lastName: true } },
+        },
+      });
 
-    return quotation;
+      await tx.activity.create({
+        data: {
+          type: ActivityType.QUOTATION_CREATED,
+          summary: `Devis ${quotation.reference} cree (${quotation.totalTtc} MAD TTC, statut ${quotation.status}${hasDiscount ? ', remise soumise a validation' : ''})`,
+          actorUserId: actorUserId || null,
+          customerId: quotation.customerId,
+          companyId: quotation.companyId,
+          leadId: quotation.leadId,
+        },
+      });
+
+      return quotation;
+    });
   }
 
   async approveQuotation(quotationId: string, approverId: string, markSent = false) {
@@ -645,6 +732,15 @@ export class FinanceService {
     ];
     if (!allowedWithoutApprovePerm.includes(status)) {
       throw new BadRequestException(`Unsupported status transition to ${status}`);
+    }
+    if (
+      q.status === QuotationStatus.CONVERTED ||
+      q.status === QuotationStatus.REJECTED ||
+      q.status === QuotationStatus.EXPIRED
+    ) {
+      throw new BadRequestException(
+        `Quotation in terminal status ${q.status} cannot transition to ${status}`,
+      );
     }
     if (
       (status === QuotationStatus.SENT || status === QuotationStatus.ACCEPTED) &&
@@ -735,86 +831,92 @@ export class FinanceService {
     actorUserId?: string,
     paymentTerms?: string,
   ) {
-    const q = await this.prisma.quotation.findFirst({
-      where: { id: quotationId, deletedAt: null },
-      include: { items: true },
-    });
-    if (!q) throw new NotFoundException('Quotation not found');
-    if (
-      q.status === QuotationStatus.DRAFT ||
-      q.status === QuotationStatus.PENDING_APPROVAL ||
-      q.status === QuotationStatus.REJECTED ||
-      q.status === QuotationStatus.EXPIRED ||
-      q.status === QuotationStatus.CONVERTED
-    ) {
-      throw new BadRequestException(
+    return this.prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT id FROM "quotations" WHERE id = ${quotationId}::uuid FOR UPDATE`;
+      const q = await tx.quotation.findFirst({
+        where: { id: quotationId, deletedAt: null },
+        include: { items: true },
+      });
+      if (!q) throw new NotFoundException('Quotation not found');
+      if (
+        q.status === QuotationStatus.DRAFT ||
+        q.status === QuotationStatus.PENDING_APPROVAL ||
+        q.status === QuotationStatus.REJECTED ||
+        q.status === QuotationStatus.EXPIRED ||
         q.status === QuotationStatus.CONVERTED
-          ? 'Quotation has already been converted into an invoice'
-          : 'Quotation must be approved (and not expired/rejected) before converting into a legal invoice',
+      ) {
+        throw new BadRequestException(
+          q.status === QuotationStatus.CONVERTED
+            ? 'Quotation has already been converted into an invoice'
+            : 'Quotation must be approved (and not expired/rejected) before converting into a legal invoice',
+        );
+      }
+
+      const reference = await this.prisma.nextDocumentReference(
+        'FAC',
+        () => tx.invoice.count(),
+        tx,
       );
-    }
+      const resolvedDays = Number(dueInDays || 30);
+      const dueDate = new Date(Date.now() + resolvedDays * 24 * 60 * 60 * 1000);
 
-    const invCount = await this.prisma.invoice.count();
-    const reference = `FAC-${new Date().getFullYear()}-${String(invCount + 1).padStart(4, '0')}`;
-    const resolvedDays = Number(dueInDays || 30);
-    const dueDate = new Date(Date.now() + resolvedDays * 24 * 60 * 60 * 1000);
-
-    const invoice = await this.prisma.invoice.create({
-      data: {
-        reference,
-        invoiceType: InvoiceType.INVOICE,
-        quotationId: q.id,
-        customerId: q.customerId,
-        companyId: q.companyId,
-        relatedProgrammeId: q.relatedProgrammeId,
-        relatedSessionId: q.relatedSessionId,
-        assignedEmployeeId: q.assignedEmployeeId || actorUserId || null,
-        taxConfigId: q.taxConfigId,
-        dueDate,
-        paymentTermsDays: resolvedDays,
-        paymentTerms: paymentTerms || `${resolvedDays} jours date de facture`,
-        subtotalHt: q.subtotalHt,
-        discountAmount: q.discountAmount,
-        taxRatePercent: q.taxRatePercent,
-        taxAmount: q.taxAmount,
-        totalTtc: q.totalTtc,
-        paidAmountMad: 0,
-        balanceDueMad: q.totalTtc,
-        status: InvoiceStatus.ISSUED,
-        notes: q.notes,
-        items: {
-          create: q.items.map((it) => ({
-            programmeId: it.programmeId,
-            description: it.description,
-            quantity: it.quantity,
-            unitPriceMad: it.unitPriceMad,
-            discountPercent: it.discountPercent,
-            taxRatePercent: it.taxRatePercent,
-            lineTotalHt: it.lineTotalHt,
-            lineTotalTtc: it.lineTotalTtc,
-            sortOrder: it.sortOrder,
-          })),
+      const invoice = await tx.invoice.create({
+        data: {
+          reference,
+          invoiceType: InvoiceType.INVOICE,
+          quotationId: q.id,
+          customerId: q.customerId,
+          companyId: q.companyId,
+          relatedProgrammeId: q.relatedProgrammeId,
+          relatedSessionId: q.relatedSessionId,
+          assignedEmployeeId: q.assignedEmployeeId || actorUserId || null,
+          taxConfigId: q.taxConfigId,
+          dueDate,
+          paymentTermsDays: resolvedDays,
+          paymentTerms: paymentTerms || `${resolvedDays} jours date de facture`,
+          subtotalHt: q.subtotalHt,
+          discountAmount: q.discountAmount,
+          taxRatePercent: q.taxRatePercent,
+          taxAmount: q.taxAmount,
+          totalTtc: q.totalTtc,
+          paidAmountMad: 0,
+          balanceDueMad: q.totalTtc,
+          status: InvoiceStatus.ISSUED,
+          notes: q.notes,
+          items: {
+            create: q.items.map((it) => ({
+              programmeId: it.programmeId,
+              description: it.description,
+              quantity: it.quantity,
+              unitPriceMad: it.unitPriceMad,
+              discountPercent: it.discountPercent,
+              taxRatePercent: it.taxRatePercent,
+              lineTotalHt: it.lineTotalHt,
+              lineTotalTtc: it.lineTotalTtc,
+              sortOrder: it.sortOrder,
+            })),
+          },
         },
-      },
-      include: { items: true, customer: true, company: true },
-    });
+        include: { items: true, customer: true, company: true },
+      });
 
-    await this.prisma.quotation.update({
-      where: { id: q.id },
-      data: { status: QuotationStatus.CONVERTED },
-    });
+      await tx.quotation.update({
+        where: { id: q.id },
+        data: { status: QuotationStatus.CONVERTED },
+      });
 
-    await this.prisma.activity.create({
-      data: {
-        type: ActivityType.INVOICE_ISSUED,
-        summary: `Facture ${invoice.reference} emise depuis devis ${q.reference} (${invoice.totalTtc} MAD TTC)`,
-        actorUserId: actorUserId || null,
-        customerId: invoice.customerId,
-        companyId: invoice.companyId,
-      },
-    });
+      await tx.activity.create({
+        data: {
+          type: ActivityType.INVOICE_ISSUED,
+          summary: `Facture ${invoice.reference} emise depuis devis ${q.reference} (${invoice.totalTtc} MAD TTC)`,
+          actorUserId: actorUserId || null,
+          customerId: invoice.customerId,
+          companyId: invoice.companyId,
+        },
+      });
 
-    return invoice;
+      return invoice;
+    });
   }
 
   async listInvoices(query: {
@@ -910,52 +1012,58 @@ export class FinanceService {
       Number(taxCfg.ratePercent),
       Number(input.discountAmount ?? 0),
     );
-    const invCount = await this.prisma.invoice.count();
-    const reference = `FAC-${new Date().getFullYear()}-${String(invCount + 1).padStart(4, '0')}`;
     const termsDays = Number(input.paymentTermsDays ?? customer.paymentTermsDays ?? 30);
     const dueDate = input.dueDate
       ? new Date(input.dueDate)
       : new Date(Date.now() + termsDays * 24 * 60 * 60 * 1000);
 
-    const invoice = await this.prisma.invoice.create({
-      data: {
-        reference,
-        invoiceType: InvoiceType.INVOICE,
-        customerId: customer.id,
-        companyId: input.companyId || customer.companyId || null,
-        relatedProgrammeId:
-          input.relatedProgrammeId || input.items[0]?.programmeId || null,
-        relatedSessionId: input.relatedSessionId || null,
-        assignedEmployeeId: input.assignedEmployeeId || actorUserId || null,
-        taxConfigId: taxCfg.id,
-        dueDate,
-        paymentTermsDays: termsDays,
-        paymentTerms: input.paymentTerms || `${termsDays} jours date de facture`,
-        subtotalHt: totals.subtotalHt,
-        discountAmount: totals.discountAmount,
-        taxRatePercent: totals.taxRatePercent,
-        taxAmount: totals.taxAmount,
-        totalTtc: totals.totalTtc,
-        paidAmountMad: 0,
-        balanceDueMad: totals.totalTtc,
-        status: input.saveAsDraft ? InvoiceStatus.DRAFT : InvoiceStatus.ISSUED,
-        notes: input.notes || '',
-        items: { create: totals.computedItems },
-      },
-      include: { items: true, customer: true, company: true, taxConfig: true },
-    });
+    return this.prisma.$transaction(async (tx) => {
+      const reference = await this.prisma.nextDocumentReference(
+        'FAC',
+        () => tx.invoice.count(),
+        tx,
+      );
 
-    await this.prisma.activity.create({
-      data: {
-        type: ActivityType.INVOICE_ISSUED,
-        summary: `Facture ${invoice.reference} emise (${invoice.totalTtc} MAD TTC, echeance ${invoice.dueDate.toISOString().slice(0, 10)})`,
-        actorUserId: actorUserId || null,
-        customerId: invoice.customerId,
-        companyId: invoice.companyId,
-      },
-    });
+      const invoice = await tx.invoice.create({
+        data: {
+          reference,
+          invoiceType: InvoiceType.INVOICE,
+          customerId: customer.id,
+          companyId: input.companyId || customer.companyId || null,
+          relatedProgrammeId:
+            input.relatedProgrammeId || input.items[0]?.programmeId || null,
+          relatedSessionId: input.relatedSessionId || null,
+          assignedEmployeeId: input.assignedEmployeeId || actorUserId || null,
+          taxConfigId: taxCfg.id,
+          dueDate,
+          paymentTermsDays: termsDays,
+          paymentTerms: input.paymentTerms || `${termsDays} jours date de facture`,
+          subtotalHt: totals.subtotalHt,
+          discountAmount: totals.discountAmount,
+          taxRatePercent: totals.taxRatePercent,
+          taxAmount: totals.taxAmount,
+          totalTtc: totals.totalTtc,
+          paidAmountMad: 0,
+          balanceDueMad: totals.totalTtc,
+          status: input.saveAsDraft ? InvoiceStatus.DRAFT : InvoiceStatus.ISSUED,
+          notes: input.notes || '',
+          items: { create: totals.computedItems },
+        },
+        include: { items: true, customer: true, company: true, taxConfig: true },
+      });
 
-    return invoice;
+      await tx.activity.create({
+        data: {
+          type: ActivityType.INVOICE_ISSUED,
+          summary: `Facture ${invoice.reference} emise (${invoice.totalTtc} MAD TTC, echeance ${invoice.dueDate.toISOString().slice(0, 10)})`,
+          actorUserId: actorUserId || null,
+          customerId: invoice.customerId,
+          companyId: invoice.companyId,
+        },
+      });
+
+      return invoice;
+    });
   }
 
   async updateInvoiceStatus(
@@ -971,6 +1079,11 @@ export class FinanceService {
     if (status === InvoiceStatus.PAID || status === InvoiceStatus.PARTIALLY_PAID) {
       throw new BadRequestException(
         'Invoice payment status can only transition through verified payments',
+      );
+    }
+    if (inv.status === InvoiceStatus.CREDITED || inv.status === InvoiceStatus.CANCELLED) {
+      throw new BadRequestException(
+        `Invoice in terminal status ${inv.status} cannot be changed to ${status}`,
       );
     }
     if (
@@ -1063,83 +1176,107 @@ export class FinanceService {
     reason: string,
     actorUserId?: string,
   ) {
-    const parent = await this.prisma.invoice.findFirst({
-      where: { id: parentInvoiceId, deletedAt: null },
-      include: { items: true },
-    });
-    if (!parent) throw new NotFoundException('Parent invoice not found');
-    if (parent.invoiceType === InvoiceType.CREDIT_NOTE) {
-      throw new BadRequestException('Cannot issue a credit note against another credit note');
-    }
-    if (
-      parent.status === InvoiceStatus.CREDITED ||
-      parent.status === InvoiceStatus.CANCELLED
-    ) {
-      throw new BadRequestException(
-        `Invoice ${parent.reference} is already ${parent.status} and cannot receive another credit note`,
+    return this.prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT id FROM "invoices" WHERE id = ${parentInvoiceId}::uuid FOR UPDATE`;
+      const parent = await tx.invoice.findFirst({
+        where: { id: parentInvoiceId, deletedAt: null },
+        include: { items: true },
+      });
+      if (!parent) throw new NotFoundException('Parent invoice not found');
+      if (parent.invoiceType === InvoiceType.CREDIT_NOTE) {
+        throw new BadRequestException('Cannot issue a credit note against another credit note');
+      }
+      if (
+        parent.status === InvoiceStatus.CREDITED ||
+        parent.status === InvoiceStatus.CANCELLED
+      ) {
+        throw new BadRequestException(
+          `Invoice ${parent.reference} is already ${parent.status} and cannot receive another credit note`,
+        );
+      }
+
+      const reference = await this.prisma.nextDocumentReference(
+        'AVO',
+        () => tx.invoice.count({ where: { invoiceType: InvoiceType.CREDIT_NOTE } }),
+        tx,
       );
-    }
+      const alreadyPaidMad = Number(parent.paidAmountMad || 0);
+      const creditNoteSummary = reason || `Avoir sur facture ${parent.reference}`;
+      const refundNote =
+        alreadyPaidMad > 0
+          ? ` | Credit client/remboursement a traiter: ${alreadyPaidMad} MAD deja encaisse.`
+          : '';
 
-    const count = await this.prisma.invoice.count({
-      where: { invoiceType: InvoiceType.CREDIT_NOTE },
-    });
-    const reference = `AVO-${new Date().getFullYear()}-${String(count + 1).padStart(4, '0')}`;
-
-    const creditNote = await this.prisma.invoice.create({
-      data: {
-        reference,
-        invoiceType: InvoiceType.CREDIT_NOTE,
-        parentInvoiceId: parent.id,
-        customerId: parent.customerId,
-        companyId: parent.companyId,
-        relatedProgrammeId: parent.relatedProgrammeId,
-        relatedSessionId: parent.relatedSessionId,
-        assignedEmployeeId: parent.assignedEmployeeId,
-        taxConfigId: parent.taxConfigId,
-        dueDate: new Date(),
-        paymentTerms: 'Avoir immediat',
-        paymentTermsDays: 0,
-        subtotalHt: parent.subtotalHt,
-        discountAmount: parent.discountAmount,
-        taxRatePercent: parent.taxRatePercent,
-        taxAmount: parent.taxAmount,
-        totalTtc: parent.totalTtc,
-        paidAmountMad: 0,
-        balanceDueMad: 0,
-        status: InvoiceStatus.CREDITED,
-        notes: reason || `Avoir sur facture ${parent.reference}`,
-        items: {
-          create: parent.items.map((it) => ({
-            programmeId: it.programmeId,
-            description: `Avoir: ${it.description}`,
-            quantity: it.quantity,
-            unitPriceMad: it.unitPriceMad,
-            discountPercent: it.discountPercent,
-            taxRatePercent: it.taxRatePercent,
-            lineTotalHt: it.lineTotalHt,
-            lineTotalTtc: it.lineTotalTtc,
-            sortOrder: it.sortOrder,
-          })),
+      const creditNote = await tx.invoice.create({
+        data: {
+          reference,
+          invoiceType: InvoiceType.CREDIT_NOTE,
+          parentInvoiceId: parent.id,
+          customerId: parent.customerId,
+          companyId: parent.companyId,
+          relatedProgrammeId: parent.relatedProgrammeId,
+          relatedSessionId: parent.relatedSessionId,
+          assignedEmployeeId: parent.assignedEmployeeId,
+          taxConfigId: parent.taxConfigId,
+          dueDate: new Date(),
+          paymentTerms: 'Avoir immediat',
+          paymentTermsDays: 0,
+          subtotalHt: parent.subtotalHt,
+          discountAmount: parent.discountAmount,
+          taxRatePercent: parent.taxRatePercent,
+          taxAmount: parent.taxAmount,
+          totalTtc: parent.totalTtc,
+          paidAmountMad: 0,
+          balanceDueMad: 0,
+          status: InvoiceStatus.CREDITED,
+          notes: `${creditNoteSummary}${refundNote}`,
+          items: {
+            create: parent.items.map((it) => ({
+              programmeId: it.programmeId,
+              description: `Avoir: ${it.description}`,
+              quantity: it.quantity,
+              unitPriceMad: it.unitPriceMad,
+              discountPercent: it.discountPercent,
+              taxRatePercent: it.taxRatePercent,
+              lineTotalHt: it.lineTotalHt,
+              lineTotalTtc: it.lineTotalTtc,
+              sortOrder: it.sortOrder,
+            })),
+          },
         },
-      },
-      include: { items: true, customer: true },
-    });
+        include: { items: true, customer: true },
+      });
 
-    await this.prisma.invoice.update({
-      where: { id: parent.id },
-      data: { status: InvoiceStatus.CREDITED, balanceDueMad: 0 },
-    });
+      await tx.invoice.update({
+        where: { id: parent.id },
+        data: { status: InvoiceStatus.CREDITED, balanceDueMad: 0 },
+      });
 
-    await this.prisma.activity.create({
-      data: {
-        type: ActivityType.INVOICE_ISSUED,
-        summary: `Avoir ${creditNote.reference} emis sur facture ${parent.reference}`,
-        actorUserId: actorUserId || null,
-        customerId: parent.customerId,
-      },
-    });
+      await tx.activity.create({
+        data: {
+          type: ActivityType.INVOICE_ISSUED,
+          summary: `Avoir ${creditNote.reference} emis sur facture ${parent.reference}${refundNote}`,
+          actorUserId: actorUserId || null,
+          customerId: parent.customerId,
+        },
+      });
 
-    return creditNote;
+      await tx.auditLog.create({
+        data: {
+          actorUserId: actorUserId || null,
+          action: 'CREDIT_NOTE_ISSUED',
+          entityType: 'Invoice',
+          entityId: creditNote.id,
+          afterJson: {
+            parentInvoiceId: parent.id,
+            totalTtc: Number(parent.totalTtc),
+            alreadyPaidMad,
+          } as any,
+        },
+      });
+
+      return { ...creditNote, refundableCreditMad: alreadyPaidMad };
+    });
   }
 
   async recordPayment(input: {
@@ -1156,6 +1293,7 @@ export class FinanceService {
     }
 
     return this.prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT id FROM "invoices" WHERE id = ${input.invoiceId}::uuid FOR UPDATE`;
       const invoice = await tx.invoice.findFirst({
         where: { id: input.invoiceId, deletedAt: null },
       });
@@ -1177,9 +1315,10 @@ export class FinanceService {
             in: [PaymentVerificationStatus.PENDING_VERIFICATION, PaymentVerificationStatus.VERIFIED],
           },
         },
-        _sum: { amountMad: true },
+        _sum: { amountMad: true, refundedAmountMad: true },
       });
-      const alreadyCommitted = Number(pendingAgg._sum.amountMad ?? 0);
+      const alreadyCommitted =
+        Number(pendingAgg._sum.amountMad ?? 0) - Number(pendingAgg._sum.refundedAmountMad ?? 0);
       const remainingAllowable = Number((Number(invoice.totalTtc) - alreadyCommitted).toFixed(2));
       if (amount > remainingAllowable + 0.01) {
         throw new BadRequestException(
@@ -1187,8 +1326,11 @@ export class FinanceService {
         );
       }
 
-      const payCount = await tx.payment.count();
-      const reference = `PAY-${new Date().getFullYear()}-${String(payCount + 1).padStart(4, '0')}`;
+      const reference = await this.prisma.nextDocumentReference(
+        'PAY',
+        () => tx.payment.count(),
+        tx,
+      );
 
       return tx.payment.create({
         data: {
@@ -1216,6 +1358,7 @@ export class FinanceService {
     rejectionReason?: string,
   ) {
     return this.prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT id FROM "payments" WHERE id = ${paymentId}::uuid FOR UPDATE`;
       const payment = await tx.payment.findUnique({
         where: { id: paymentId },
         include: { invoice: true },
@@ -1236,10 +1379,11 @@ export class FinanceService {
 
       let receiptNumber = payment.receiptNumber;
       if (approve && !receiptNumber) {
-        const verifiedCount = await tx.payment.count({
-          where: { receiptNumber: { not: null } },
-        });
-        receiptNumber = `REC-${new Date().getFullYear()}-${String(verifiedCount + 1).padStart(4, '0')}`;
+        receiptNumber = await this.prisma.nextDocumentReference(
+          'REC',
+          () => tx.payment.count({ where: { receiptNumber: { not: null } } }),
+          tx,
+        );
       }
 
       const updatedPayment = await tx.payment.update({
@@ -1258,10 +1402,18 @@ export class FinanceService {
           invoiceId: payment.invoiceId,
           verificationStatus: PaymentVerificationStatus.VERIFIED,
         },
-        _sum: { amountMad: true },
+        _sum: { amountMad: true, refundedAmountMad: true },
       });
 
-      const totalPaid = Number(verifiedAgg._sum.amountMad ?? 0);
+      const totalPaid = Math.max(
+        0,
+        Number(
+          (
+            Number(verifiedAgg._sum.amountMad ?? 0) -
+            Number(verifiedAgg._sum.refundedAmountMad ?? 0)
+          ).toFixed(2),
+        ),
+      );
       const totalTtc = Number(payment.invoice.totalTtc);
       const balanceDue = Math.max(0, Number((totalTtc - totalPaid).toFixed(2)));
 
@@ -1308,12 +1460,145 @@ export class FinanceService {
             customerId: payment.customerId,
           },
         });
+
+        if (this.outbox) {
+          await this.outbox.enqueue(
+            {
+              aggregateType: 'Payment',
+              aggregateId: payment.id,
+              eventType: 'PAYMENT_RECEIVED',
+              idempotencyKey: `payment-received:${payment.id}`,
+              destination: 'NATIVE_AUTOMATION',
+              payload: {
+                paymentId: payment.id,
+                invoiceId: updatedInvoice.id,
+                invoiceReference: updatedInvoice.reference,
+                receiptNumber: updatedPayment.receiptNumber,
+                customerId: payment.customerId,
+                amountMad: Number(payment.amountMad),
+                invoiceStatus,
+              },
+            },
+            tx,
+          );
+        }
       }
 
       return {
         paymentId: payment.id,
         receiptNumber: updatedPayment.receiptNumber,
         verificationStatus: newStatus,
+        invoice: updatedInvoice,
+      };
+    });
+  }
+
+  async refundPayment(
+    paymentId: string,
+    actorUserId: string,
+    reason: string,
+    amountMad?: number,
+  ) {
+    return this.prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT id FROM "payments" WHERE id = ${paymentId}::uuid FOR UPDATE`;
+      const payment = await tx.payment.findUnique({
+        where: { id: paymentId },
+        include: { invoice: true },
+      });
+      if (!payment) throw new NotFoundException('Payment not found');
+      if (payment.verificationStatus !== PaymentVerificationStatus.VERIFIED) {
+        throw new BadRequestException('Only verified payments can be refunded');
+      }
+      const alreadyRefunded = Number(payment.refundedAmountMad || 0);
+      const refundable = Number((Number(payment.amountMad) - alreadyRefunded).toFixed(2));
+      if (refundable <= 0) {
+        throw new BadRequestException('Payment has already been fully refunded');
+      }
+      const requestedRefund = amountMad !== undefined ? Number(amountMad) : refundable;
+      if (!Number.isFinite(requestedRefund) || requestedRefund <= 0 || requestedRefund > refundable + 0.01) {
+        throw new BadRequestException(
+          `Refund amount must be between 0.01 and ${refundable} MAD`,
+        );
+      }
+
+      const nextRefundedTotal = Number((alreadyRefunded + requestedRefund).toFixed(2));
+      const updatedPayment = await tx.payment.update({
+        where: { id: payment.id },
+        data: {
+          refundedAmountMad: nextRefundedTotal,
+          refundReason: reason.trim(),
+          refundedAt: new Date(),
+          refundedById: actorUserId,
+        },
+      });
+
+      const verifiedAgg = await tx.payment.aggregate({
+        where: {
+          invoiceId: payment.invoiceId,
+          verificationStatus: PaymentVerificationStatus.VERIFIED,
+        },
+        _sum: { amountMad: true, refundedAmountMad: true },
+      });
+
+      const netPaid = Math.max(
+        0,
+        Number(
+          (
+            Number(verifiedAgg._sum.amountMad ?? 0) -
+            Number(verifiedAgg._sum.refundedAmountMad ?? 0)
+          ).toFixed(2),
+        ),
+      );
+      const totalTtc = Number(payment.invoice.totalTtc);
+      const balanceDue = Math.max(0, Number((totalTtc - netPaid).toFixed(2)));
+      const nextStatus =
+        payment.invoice.status === InvoiceStatus.CREDITED ||
+        payment.invoice.status === InvoiceStatus.CANCELLED
+          ? payment.invoice.status
+          : netPaid >= totalTtc && totalTtc > 0
+            ? InvoiceStatus.PAID
+            : netPaid > 0
+              ? InvoiceStatus.PARTIALLY_PAID
+              : payment.invoice.dueDate < new Date()
+                ? InvoiceStatus.OVERDUE
+                : InvoiceStatus.ISSUED;
+
+      const updatedInvoice = await tx.invoice.update({
+        where: { id: payment.invoiceId },
+        data: {
+          paidAmountMad: netPaid,
+          balanceDueMad: balanceDue,
+          status: nextStatus,
+        },
+      });
+
+      await tx.activity.create({
+        data: {
+          type: ActivityType.STATUS_CHANGE,
+          summary: `Remboursement ${requestedRefund} MAD sur paiement ${payment.reference} (${reason.trim()})`,
+          actorUserId,
+          customerId: payment.customerId,
+        },
+      });
+
+      await tx.auditLog.create({
+        data: {
+          actorUserId,
+          action: 'PAYMENT_REFUNDED',
+          entityType: 'Payment',
+          entityId: payment.id,
+          afterJson: {
+            refundAmountMad: requestedRefund,
+            refundedAmountTotalMad: nextRefundedTotal,
+            reason: reason.trim(),
+            invoiceBalanceDueMad: balanceDue,
+          } as any,
+        },
+      });
+
+      return {
+        payment: updatedPayment,
+        refundedAmountMad: requestedRefund,
         invoice: updatedInvoice,
       };
     });
@@ -1553,8 +1838,9 @@ export class FinanceService {
     const taxRate = Number(input.taxRatePercent ?? 20);
     const taxAmount = Number(((ht * taxRate) / 100).toFixed(2));
     const totalTtc = Number((ht + taxAmount).toFixed(2));
-    const count = await this.prisma.expense.count();
-    const reference = `EXP-${new Date().getFullYear()}-${String(count + 1).padStart(4, '0')}`;
+    const reference = await this.prisma.nextDocumentReference('EXP', () =>
+      this.prisma.expense.count(),
+    );
     const status = input.status || ExpenseStatus.DRAFT;
     if (
       (status === ExpenseStatus.APPROVED || status === ExpenseStatus.PAID) &&

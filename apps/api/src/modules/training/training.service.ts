@@ -2,7 +2,9 @@ import {
   BadRequestException,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
+import { Cron, CronExpression } from '@nestjs/schedule';
 import {
   AttendanceState,
   CertificateStatus,
@@ -15,10 +17,57 @@ import {
 import { randomBytes } from 'node:crypto';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { buildPaginationMeta } from '../../common/dto/pagination.dto';
+import { OutboxService } from '../jobs/jobs.module';
 
 @Injectable()
 export class TrainingService {
-  constructor(private readonly prisma: PrismaService) {}
+  private isSweepingUpcoming = false;
+
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly outbox?: OutboxService,
+  ) {}
+
+  @Cron(CronExpression.EVERY_HOUR)
+  async sweepUpcomingSessions(): Promise<{ queued: number }> {
+    if (this.isSweepingUpcoming || !this.outbox) return { queued: 0 };
+    this.isSweepingUpcoming = true;
+    try {
+      const now = new Date();
+      const in48h = new Date(now.getTime() + 48 * 3600 * 1000);
+      const upcoming = await this.prisma.trainingSession.findMany({
+        where: {
+          deletedAt: null,
+          status: { in: [SessionStatus.OPEN, SessionStatus.CONFIRMED] },
+          startDate: { gte: now, lte: in48h },
+        },
+        include: { programme: { select: { title: true, reference: true } } },
+        take: 50,
+      });
+      let queued = 0;
+      for (const s of upcoming) {
+        const dayKey = s.startDate.toISOString().slice(0, 10);
+        await this.outbox.enqueue({
+          aggregateType: 'TrainingSession',
+          aggregateId: s.id,
+          eventType: 'TRAINING_APPROACHING',
+          idempotencyKey: `training-approaching:${s.id}:${dayKey}`,
+          destination: 'NATIVE_AUTOMATION',
+          payload: {
+            sessionId: s.id,
+            reference: s.reference,
+            programmeTitle: s.programme?.title,
+            startDate: s.startDate.toISOString(),
+            locationId: s.locationId,
+          },
+        });
+        queued++;
+      }
+      return { queued };
+    } finally {
+      this.isSweepingUpcoming = false;
+    }
+  }
 
   async getCatalogueTaxonomy() {
     return this.prisma.trainingPole.findMany({
@@ -305,8 +354,9 @@ export class TrainingService {
       }
     }
 
-    const count = await this.prisma.trainingSession.count();
-    const reference = `SES-${new Date().getFullYear()}-${String(count + 1).padStart(4, '0')}`;
+    const reference = await this.prisma.nextDocumentReference('SES', () =>
+      this.prisma.trainingSession.count(),
+    );
 
     return this.prisma.trainingSession.create({
       data: {
@@ -365,6 +415,7 @@ export class TrainingService {
     leadId?: string;
   }) {
     return this.prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT id FROM "training_sessions" WHERE id = ${input.sessionId}::uuid FOR UPDATE`;
       const session = await tx.trainingSession.findFirst({
         where: { id: input.sessionId, deletedAt: null },
       });
@@ -414,10 +465,13 @@ export class TrainingService {
       });
 
       const isWaitlisted = activeCount >= session.capacity;
-      const regCount = await tx.registration.count();
-      const reference = `REG-${new Date().getFullYear()}-${String(regCount + 1).padStart(4, '0')}-${Math.floor(10 + Math.random() * 89)}`;
+      const reference = await this.prisma.nextDocumentReference(
+        'REG',
+        () => tx.registration.count(),
+        tx,
+      );
 
-      return tx.registration.create({
+      const createdReg = await tx.registration.create({
         data: {
           reference,
           sessionId: session.id,
@@ -430,6 +484,29 @@ export class TrainingService {
         },
         include: { participant: true, session: { include: { programme: true } } },
       });
+
+      if (!isWaitlisted && this.outbox) {
+        await this.outbox.enqueue(
+          {
+            aggregateType: 'Registration',
+            aggregateId: createdReg.id,
+            eventType: 'REGISTRATION_CONFIRMED',
+            idempotencyKey: `registration-confirmed:${createdReg.id}`,
+            destination: 'NATIVE_AUTOMATION',
+            payload: {
+              registrationId: createdReg.id,
+              reference: createdReg.reference,
+              sessionId: session.id,
+              participantEmail: participant.email,
+              customerId: input.customerId || null,
+              leadId: input.leadId || null,
+            },
+          },
+          tx,
+        );
+      }
+
+      return createdReg;
     });
   }
 
@@ -478,37 +555,85 @@ export class TrainingService {
   }
 
   async issueCertificate(registrationId: string) {
-    const reg = await this.prisma.registration.findUnique({
-      where: { id: registrationId },
-      include: { participant: true, session: { include: { programme: true } }, attendance: true },
-    });
-    if (!reg) throw new NotFoundException('Registration not found');
+    return this.prisma.$transaction(async (tx) => {
+      const reg = await tx.registration.findUnique({
+        where: { id: registrationId },
+        include: { participant: true, session: { include: { programme: true } }, attendance: true },
+      });
+      if (!reg) throw new NotFoundException('Registration not found');
+      if (
+        reg.status !== RegistrationStatus.CONFIRMED &&
+        reg.status !== RegistrationStatus.COMPLETED
+      ) {
+        throw new BadRequestException(
+          `Cannot issue certificate for registration in status ${reg.status}`,
+        );
+      }
+      const attended = reg.attendance.some(
+        (a) =>
+          a.morningState === AttendanceState.PRESENT ||
+          a.morningState === AttendanceState.LATE ||
+          a.afternoonState === AttendanceState.PRESENT ||
+          a.afternoonState === AttendanceState.LATE,
+      );
+      if (!attended) {
+        throw new BadRequestException(
+          'Cannot issue training certificate without at least one verified PRESENT or LATE attendance record',
+        );
+      }
 
-    const existing = await this.prisma.certificate.findUnique({
-      where: { registrationId },
-    });
-    if (existing) return existing;
+      const existing = await tx.certificate.findUnique({
+        where: { registrationId },
+      });
+      if (existing) return existing;
 
-    const certCount = await this.prisma.certificate.count();
-    const certificateNumber = `CERT-${new Date().getFullYear()}-${String(certCount + 1).padStart(5, '0')}`;
-    const verificationCode = `IM-${randomBytes(6).toString('hex').toUpperCase()}`;
+      const certificateNumber = await this.prisma.nextDocumentReference(
+        'CERT',
+        () => tx.certificate.count(),
+        tx,
+      );
+      const verificationCode = `IM-${randomBytes(6).toString('hex').toUpperCase()}`;
 
-    await this.prisma.registration.update({
-      where: { id: registrationId },
-      data: { status: RegistrationStatus.COMPLETED },
-    });
+      await tx.registration.update({
+        where: { id: registrationId },
+        data: { status: RegistrationStatus.COMPLETED },
+      });
 
-    return this.prisma.certificate.create({
-      data: {
-        certificateNumber,
-        registrationId: reg.id,
-        participantId: reg.participantId,
-        sessionId: reg.sessionId,
-        status: CertificateStatus.ISSUED,
-        verificationCode,
-        issuedAt: new Date(),
-      },
-      include: { participant: true, session: { include: { programme: true } } },
+      const cert = await tx.certificate.create({
+        data: {
+          certificateNumber,
+          registrationId: reg.id,
+          participantId: reg.participantId,
+          sessionId: reg.sessionId,
+          status: CertificateStatus.ISSUED,
+          verificationCode,
+          issuedAt: new Date(),
+        },
+        include: { participant: true, session: { include: { programme: true } } },
+      });
+
+      if (this.outbox) {
+        await this.outbox.enqueue(
+          {
+            aggregateType: 'Certificate',
+            aggregateId: cert.id,
+            eventType: 'TRAINING_COMPLETED',
+            idempotencyKey: `training-completed:${reg.id}`,
+            destination: 'NATIVE_AUTOMATION',
+            payload: {
+              certificateId: cert.id,
+              certificateNumber: cert.certificateNumber,
+              registrationId: reg.id,
+              sessionId: reg.sessionId,
+              participantEmail: reg.participant.email,
+              customerId: reg.customerId || null,
+            },
+          },
+          tx,
+        );
+      }
+
+      return cert;
     });
   }
 

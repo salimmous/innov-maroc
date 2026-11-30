@@ -31,16 +31,24 @@ import {
   RequirePermissions,
 } from '../../common/decorators/auth.decorators';
 import { JwtAuthGuard, PermissionsGuard } from '../../common/guards/rbac.guards';
+import {
+  CreateDepartmentDto,
+  CreateEmployeeDto,
+  CreateInternalApprovalDto,
+  CreateProjectDto,
+  DecideInternalApprovalDto,
+  RecordEmployeeAttendanceDto,
+  UpdateEmployeeDto,
+  UpdateProjectDto,
+  UpdateRolePermissionsDto,
+} from './dto/team.dto';
 
 @Injectable()
 export class TeamService {
   constructor(private readonly prisma: PrismaService) {}
 
   private async nextCode(prefix: string, countFn: () => Promise<number>): Promise<string> {
-    const year = new Date().getFullYear();
-    const count = await countFn();
-    const rand = Math.floor(100 + Math.random() * 900);
-    return `${prefix}-${year}-${String(count + 1).padStart(4, '0')}-${rand}`;
+    return this.prisma.nextDocumentReference(prefix, countFn);
   }
 
   async listEmployees(departmentId?: string) {
@@ -68,57 +76,98 @@ export class TeamService {
       orderBy: { createdAt: 'asc' },
     });
 
-    const enriched = await Promise.all(
-      employees.map(async (emp) => {
-        const [assignedLeads, openTasks, overdueTasks, wonDeals, resolvedTickets, attendanceDays] =
-          await Promise.all([
-            this.prisma.lead.count({ where: { ownerId: emp.userId, deletedAt: null } }),
-            this.prisma.task.count({
-              where: {
-                assigneeId: emp.userId,
-                deletedAt: null,
-                status: { in: [TaskStatus.TODO, TaskStatus.IN_PROGRESS] },
-              },
-            }),
-            this.prisma.task.count({
-              where: {
-                assigneeId: emp.userId,
-                deletedAt: null,
-                status: { in: [TaskStatus.TODO, TaskStatus.IN_PROGRESS, TaskStatus.OVERDUE] },
-                dueAt: { lt: new Date() },
-              },
-            }),
-            this.prisma.deal.count({
-              where: { ownerId: emp.userId, status: 'WON', deletedAt: null },
-            }),
-            this.prisma.supportTicket.count({
-              where: { assignedEmployeeId: emp.userId, status: { in: ['RESOLVED', 'CLOSED'] } },
-            }),
-            this.prisma.employeeAttendance.count({
-              where: {
-                employeeId: emp.id,
-                status: { in: [EmployeeAttendanceState.PRESENT, EmployeeAttendanceState.REMOTE, EmployeeAttendanceState.MISSION] },
-              },
-            }),
-          ]);
-        const capacity = Math.max(1, emp.workloadCapacity || 40);
-        const utilizationPercent = Math.min(100, Math.round((openTasks / capacity) * 100));
-        return {
-          ...emp,
-          metrics: {
-            assignedLeads,
-            openTasks,
-            overdueTasks,
-            wonDeals,
-            resolvedTickets,
-            attendanceDays,
-            utilizationPercent,
-          },
-        };
-      }),
-    );
+    if (employees.length === 0) return [];
+    const userIds = employees.map((e) => e.userId);
+    const empIds = employees.map((e) => e.id);
+    const now = new Date();
 
-    return enriched;
+    const [leadsGrp, openTasksGrp, overdueTasksGrp, wonDealsGrp, ticketsGrp, attendanceGrp] =
+      await Promise.all([
+        this.prisma.lead.groupBy({
+          by: ['ownerId'],
+          where: { ownerId: { in: userIds }, deletedAt: null },
+          _count: { _all: true },
+        }),
+        this.prisma.task.groupBy({
+          by: ['assigneeId'],
+          where: {
+            assigneeId: { in: userIds },
+            deletedAt: null,
+            status: { in: [TaskStatus.TODO, TaskStatus.IN_PROGRESS] },
+          },
+          _count: { _all: true },
+        }),
+        this.prisma.task.groupBy({
+          by: ['assigneeId'],
+          where: {
+            assigneeId: { in: userIds },
+            deletedAt: null,
+            status: { in: [TaskStatus.TODO, TaskStatus.IN_PROGRESS, TaskStatus.OVERDUE] },
+            dueAt: { lt: now },
+          },
+          _count: { _all: true },
+        }),
+        this.prisma.deal.groupBy({
+          by: ['ownerId'],
+          where: { ownerId: { in: userIds }, status: 'WON', deletedAt: null },
+          _count: { _all: true },
+        }),
+        this.prisma.supportTicket.groupBy({
+          by: ['assignedEmployeeId'],
+          where: {
+            assignedEmployeeId: { in: userIds },
+            status: { in: ['RESOLVED', 'CLOSED'] },
+          },
+          _count: { _all: true },
+        }),
+        this.prisma.employeeAttendance.groupBy({
+          by: ['employeeId'],
+          where: {
+            employeeId: { in: empIds },
+            status: {
+              in: [
+                EmployeeAttendanceState.PRESENT,
+                EmployeeAttendanceState.REMOTE,
+                EmployeeAttendanceState.MISSION,
+              ],
+            },
+          },
+          _count: { _all: true },
+        }),
+      ]);
+
+    const toMap = <T extends Record<string, any>>(rows: T[], key: keyof T) =>
+      new Map(rows.filter((r) => r[key]).map((r) => [String(r[key]), Number(r._count?._all ?? 0)]));
+
+    const leadsMap = toMap(leadsGrp, 'ownerId');
+    const openMap = toMap(openTasksGrp, 'assigneeId');
+    const overdueMap = toMap(overdueTasksGrp, 'assigneeId');
+    const dealsMap = toMap(wonDealsGrp, 'ownerId');
+    const ticketsMap = toMap(ticketsGrp, 'assignedEmployeeId');
+    const attMap = toMap(attendanceGrp, 'employeeId');
+
+    return employees.map((emp) => {
+      const assignedLeads = leadsMap.get(emp.userId) ?? 0;
+      const openTasks = openMap.get(emp.userId) ?? 0;
+      const overdueTasks = overdueMap.get(emp.userId) ?? 0;
+      const wonDeals = dealsMap.get(emp.userId) ?? 0;
+      const resolvedTickets = ticketsMap.get(emp.userId) ?? 0;
+      const attendanceDays = attMap.get(emp.id) ?? 0;
+      const capacity = Math.max(1, emp.workloadCapacity || 40);
+      const utilizationPercent = Math.min(100, Math.round((openTasks / capacity) * 100));
+      return {
+        ...emp,
+        metrics: {
+          assignedLeads,
+          openTasks,
+          overdueTasks,
+          wonDeals,
+          resolvedTickets,
+          attendanceDays,
+          utilizationPercent,
+        },
+      };
+    });
   }
 
   async createEmployee(input: {
@@ -210,14 +259,23 @@ export class TeamService {
   ) {
     const emp = await this.prisma.employee.findUnique({
       where: { id: employeeId },
-      include: { primaryRole: true },
+      include: {
+        primaryRole: true,
+        user: { include: { userRoles: { include: { role: true } } } },
+      },
     });
     if (!emp) throw new NotFoundException('Employee not found');
 
     const isSuperAdmin = Boolean(actor?.roles?.includes('SUPER_ADMIN'));
+    const targetIsProtected =
+      emp.primaryRole?.code === 'SUPER_ADMIN' ||
+      emp.primaryRole?.code === 'COMPANY_OWNER' ||
+      emp.user.userRoles.some(
+        (ur) => ur.role.code === 'SUPER_ADMIN' || ur.role.code === 'COMPANY_OWNER',
+      );
     if (
       actor &&
-      (emp.primaryRole?.code === 'SUPER_ADMIN' ||
+      (targetIsProtected ||
         body.roleCode === 'SUPER_ADMIN' ||
         body.roleCode === 'COMPANY_OWNER') &&
       !isSuperAdmin
@@ -227,10 +285,13 @@ export class TeamService {
       );
     }
 
-    if (body.isActive !== undefined) {
+    if (body.isActive !== undefined || body.roleCode !== undefined) {
       await this.prisma.user.update({
         where: { id: emp.userId },
-        data: { isActive: Boolean(body.isActive) },
+        data: {
+          ...(body.isActive !== undefined ? { isActive: Boolean(body.isActive) } : {}),
+          tokenVersion: { increment: 1 },
+        },
       });
     }
 
@@ -540,6 +601,12 @@ export class TeamService {
       where: { id: approvalId },
     });
     if (!reqItem) throw new NotFoundException('Approval request not found');
+    if (reqItem.requesterId === approverId) {
+      throw new ForbiddenException('Self-approval is not permitted (separation of duties)');
+    }
+    if (reqItem.status !== InternalApprovalStatus.PENDING) {
+      throw new BadRequestException('Only PENDING approval requests can be decided');
+    }
 
     const updated = await this.prisma.internalApprovalRequest.update({
       where: { id: approvalId },
@@ -644,17 +711,17 @@ export class TeamController {
   @RequirePermissions('team:write')
   @ApiOperation({ summary: 'Provision employee profile, user account, and RBAC role' })
   createEmployee(
-    @Body() body: Record<string, any>,
+    @Body() body: CreateEmployeeDto,
     @CurrentUser() user: AuthenticatedUser,
   ) {
-    return this.teamService.createEmployee(body as any, user);
+    return this.teamService.createEmployee(body, user);
   }
 
   @Patch('employees/:id')
   @RequirePermissions('team:write')
   updateEmployee(
     @Param('id') id: string,
-    @Body() body: Record<string, any>,
+    @Body() body: UpdateEmployeeDto,
     @CurrentUser() user: AuthenticatedUser,
   ) {
     return this.teamService.updateEmployeeRoleAndStatus(id, body, user);
@@ -668,8 +735,8 @@ export class TeamController {
 
   @Post('departments')
   @RequirePermissions('team:write')
-  createDepartment(@Body() body: Record<string, any>) {
-    return this.teamService.createDepartment(body as any);
+  createDepartment(@Body() body: CreateDepartmentDto) {
+    return this.teamService.createDepartment(body);
   }
 
   @Get('roles')
@@ -682,7 +749,7 @@ export class TeamController {
   @RequirePermissions('team:write')
   updateRolePermissions(
     @Param('id') id: string,
-    @Body() body: { permissionCodes: string[] },
+    @Body() body: UpdateRolePermissionsDto,
     @CurrentUser() user: AuthenticatedUser,
   ) {
     return this.teamService.updateRolePermissions(id, body.permissionCodes || [], user);
@@ -704,26 +771,26 @@ export class TeamController {
   }
 
   @Post('projects')
-  @RequirePermissions('tasks:write')
-  createProject(@Body() body: Record<string, any>, @CurrentUser() user: AuthenticatedUser) {
+  @RequirePermissions('hr:write')
+  createProject(@Body() body: CreateProjectDto, @CurrentUser() user: AuthenticatedUser) {
     return this.teamService.createProject(body as any, user.id);
   }
 
   @Patch('projects/:id')
-  @RequirePermissions('tasks:write')
-  updateProject(@Param('id') id: string, @Body() body: Record<string, any>) {
-    return this.teamService.updateProject(id, body as any);
+  @RequirePermissions('hr:write')
+  updateProject(@Param('id') id: string, @Body() body: UpdateProjectDto) {
+    return this.teamService.updateProject(id, body);
   }
 
   @Get('attendance')
-  @RequirePermissions('team:read')
+  @RequirePermissions('hr:read')
   listAttendance(@Query('employeeId') employeeId?: string) {
     return this.teamService.listEmployeeAttendance(employeeId);
   }
 
   @Post('attendance')
-  @RequirePermissions('team:write')
-  recordAttendance(@Body() body: Record<string, any>, @CurrentUser() user: AuthenticatedUser) {
+  @RequirePermissions('hr:write')
+  recordAttendance(@Body() body: RecordEmployeeAttendanceDto, @CurrentUser() user: AuthenticatedUser) {
     return this.teamService.recordEmployeeAttendance(body as any, user.id);
   }
 
@@ -735,15 +802,18 @@ export class TeamController {
 
   @Post('approvals')
   @RequirePermissions('tasks:write')
-  createApproval(@Body() body: Record<string, any>, @CurrentUser() user: AuthenticatedUser) {
-    return this.teamService.createInternalApproval(body as any, user.id);
+  createApproval(@Body() body: CreateInternalApprovalDto, @CurrentUser() user: AuthenticatedUser) {
+    return this.teamService.createInternalApproval(
+      { ...body, category: body.category || 'GENERAL' },
+      user.id,
+    );
   }
 
   @Post('approvals/:id/decide')
-  @RequirePermissions('team:write')
+  @RequirePermissions('hr:write')
   decideApproval(
     @Param('id') id: string,
-    @Body() body: { status: 'APPROVED' | 'REJECTED'; decisionNotes?: string },
+    @Body() body: DecideInternalApprovalDto,
     @CurrentUser() user: AuthenticatedUser,
   ) {
     return this.teamService.decideInternalApproval(id, body, user.id);

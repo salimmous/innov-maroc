@@ -43,6 +43,14 @@ import { CustomerMemoryService } from './customer-memory.service';
 import { AiEvaluationService } from './ai-evaluation.service';
 import { AiWorkforceService } from './ai-workforce.service';
 import { AiWorkforceController } from './ai-workforce.controller';
+import {
+  HandoverAiExecutionDto,
+  OrchestrateAiDto,
+  PauseAgentDto,
+  ReviewAiExecutionDto,
+  UpdateAgentConfigDto,
+  UpsertKnowledgeDocDto,
+} from './dto/workforce.dto';
 
 const sharedPolicyGuard = new AiPolicyGuardService();
 
@@ -89,6 +97,32 @@ export class AiOrchestratorService {
     return dot / (Math.sqrt(normA) * Math.sqrt(normB));
   }
 
+  private computeTrigramSimilarity(a: string, b: string): number {
+    const normalize = (s: string) =>
+      s
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+    const trigrams = (s: string): Set<string> => {
+      const padded = `  ${normalize(s)}  `;
+      const set = new Set<string>();
+      for (let i = 0; i <= padded.length - 3; i++) {
+        set.add(padded.slice(i, i + 3));
+      }
+      return set;
+    };
+    const setA = trigrams(a);
+    const setB = trigrams(b);
+    if (setA.size === 0 || setB.size === 0) return 0;
+    let intersection = 0;
+    for (const tri of setA) {
+      if (setB.has(tri)) intersection++;
+    }
+    return intersection / Math.sqrt(setA.size * setB.size);
+  }
+
   async searchKnowledge(query: string, sections?: KnowledgeSection[]) {
     const docs = await this.prisma.knowledgeDocument.findMany({
       where: {
@@ -98,30 +132,36 @@ export class AiOrchestratorService {
       },
     });
 
-    const terms = query
+    const normQuery = query
       .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '');
+    const terms = normQuery
       .split(/[^\p{L}\p{N}]+/u)
       .filter((t) => t.length >= 3);
 
-    const queryEmbedding: number[] | null = null;
-
     const scored = docs.map((doc) => {
-      const hay = `${doc.title} ${doc.content}`.toLowerCase();
+      const normTitle = doc.title
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '');
+      const normBody = `${normTitle} ${String(doc.content || '')
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')}`;
       let lexicalScore = 0;
       for (const term of terms) {
-        if (hay.includes(term)) lexicalScore += 1;
+        if (normTitle.includes(term)) lexicalScore += 3;
+        else if (normBody.includes(term)) lexicalScore += 1;
       }
-      let vectorScore = 0;
-      if (queryEmbedding && Array.isArray(doc.embeddingVectorJson)) {
-        vectorScore = this.cosineSimilarity(queryEmbedding, doc.embeddingVectorJson as number[]);
-      }
+      const semanticScore = this.computeTrigramSimilarity(query, `${doc.title} ${doc.content}`);
       return {
         id: doc.id,
         section: doc.section,
         slug: doc.slug,
         title: doc.title,
         content: doc.content,
-        score: lexicalScore + vectorScore * 5,
+        score: Math.round((lexicalScore + semanticScore * 4) * 1000) / 1000,
       };
     });
 
@@ -887,33 +927,37 @@ export class AiOrchestratorService {
     }
   }
 
+  resolveOrchestratorTargetSlug(taskDescription: string, payload?: Record<string, any>): string {
+    const lower = `${taskDescription || ''} ${JSON.stringify(payload || {})}`.toLowerCase();
+    if (lower.includes('ticket') || lower.includes('support') || lower.includes('reclamation'))
+      return 'support-agent';
+    if (lower.includes('360') || lower.includes('intelligence'))
+      return 'customer-intelligence-agent';
+    if (lower.includes('whatsapp') || lower.includes('darija')) return 'whatsapp-agent';
+    if (lower.includes('rdv') || lower.includes('rendez-vous') || lower.includes('appointment'))
+      return 'appointment-agent';
+    if (lower.includes('doublon') || lower.includes('identite') || lower.includes('identity'))
+      return 'identity-agent';
+    if (lower.includes('devis') || lower.includes('proposition') || lower.includes('quote'))
+      return 'sales-agent';
+    if (lower.includes('fidelisation') || lower.includes('retention') || lower.includes('churn'))
+      return 'retention-agent';
+    if (lower.includes('email') || lower.includes('outlook')) return 'email-agent';
+    if (lower.includes('lead') || lower.includes('prospect')) return 'lead-agent';
+    if (lower.includes('facture') || lower.includes('invoice') || lower.includes('paiement'))
+      return 'finance-agent';
+    if (lower.includes('relance') || lower.includes('follow')) return 'follow-up-agent';
+    if (lower.includes('campagne') || lower.includes('marketing')) return 'marketing-agent';
+    if (lower.includes('rapport') || lower.includes('report')) return 'reporting-agent';
+    if (lower.includes('equipe') || lower.includes('team')) return 'team-agent';
+    if (lower.includes('formation') || lower.includes('session') || lower.includes('catalogue'))
+      return 'training-agent';
+    return 'knowledge-agent';
+  }
+
   async orchestrate(taskDescription: string, payload: Record<string, any>, userId?: string) {
     const traceId = randomUUID();
-    const lower = `${taskDescription} ${JSON.stringify(payload)}`.toLowerCase();
-    let targetSlug = 'knowledge-agent';
-    if (lower.includes('ticket') || lower.includes('support') || lower.includes('reclamation'))
-      targetSlug = 'support-agent';
-    else if (lower.includes('360') || lower.includes('intelligence'))
-      targetSlug = 'customer-intelligence-agent';
-    else if (lower.includes('whatsapp') || lower.includes('darija')) targetSlug = 'whatsapp-agent';
-    else if (lower.includes('rdv') || lower.includes('rendez-vous') || lower.includes('appointment'))
-      targetSlug = 'appointment-agent';
-    else if (lower.includes('doublon') || lower.includes('identite') || lower.includes('identity'))
-      targetSlug = 'identity-agent';
-    else if (lower.includes('devis') || lower.includes('proposition') || lower.includes('quote'))
-      targetSlug = 'sales-agent';
-    else if (lower.includes('fidelisation') || lower.includes('retention') || lower.includes('churn'))
-      targetSlug = 'retention-agent';
-    else if (lower.includes('email') || lower.includes('outlook')) targetSlug = 'email-agent';
-    else if (lower.includes('lead') || lower.includes('prospect')) targetSlug = 'lead-agent';
-    else if (lower.includes('facture') || lower.includes('invoice') || lower.includes('paiement'))
-      targetSlug = 'finance-agent';
-    else if (lower.includes('relance') || lower.includes('follow')) targetSlug = 'follow-up-agent';
-    else if (lower.includes('campagne') || lower.includes('marketing')) targetSlug = 'marketing-agent';
-    else if (lower.includes('rapport') || lower.includes('report')) targetSlug = 'reporting-agent';
-    else if (lower.includes('equipe') || lower.includes('team')) targetSlug = 'team-agent';
-    else if (lower.includes('formation') || lower.includes('session') || lower.includes('catalogue'))
-      targetSlug = 'training-agent';
+    const targetSlug = this.resolveOrchestratorTargetSlug(taskDescription, payload);
 
     const execution = await this.executeAgent(
       targetSlug,
@@ -1030,24 +1074,104 @@ export class AiOrchestratorService {
       throw new ForbiddenException('Not authorized to approve AI commercial outputs');
     }
 
-    await this.prisma.aiApproval.updateMany({
-      where: { executionId },
-      data: {
-        status: approve ? ApprovalStatus.APPROVED : ApprovalStatus.REJECTED,
-        reviewedById: user.id,
-        reviewedAt: new Date(),
+    const exec = await this.prisma.aiAgentExecution.findUnique({
+      where: { id: executionId },
+      include: {
+        agent: true,
+        approvals: { orderBy: { createdAt: 'desc' }, take: 1 },
       },
+    });
+    if (!exec) throw new NotFoundException('AI execution not found');
+    if (
+      exec.approvalStatus === ApprovalStatus.APPROVED ||
+      exec.approvalStatus === ApprovalStatus.REJECTED
+    ) {
+      throw new BadRequestException(`AI execution has already been ${exec.approvalStatus.toLowerCase()}`);
+    }
+
+    const approvalRecord = exec.approvals[0];
+    const proposed = (approvalRecord?.proposedPayloadJson as Record<string, any>) || {};
+    const actionKey = String(proposed.actionKey || '');
+    const actionPayload = (proposed.payload as Record<string, any>) || {};
+    const existingOutput = (exec.outputStructuredJson as Record<string, any>) || {};
+    let approvalOutcome: Record<string, unknown> = {
+      approved: approve,
+      reviewedByUserId: user.id,
+      reviewedAt: new Date().toISOString(),
+    };
+
+    if (approve) {
+      if (actionKey === 'create_internal_task') {
+        const createdTask = await this.prisma.task.create({
+          data: {
+            title: String(actionPayload.taskTitle || `Action approuvee IA: ${exec.agent?.name || 'Agent'}`),
+            description: `Generee apres approbation humaine de l'execution IA ${exec.id}`,
+            priority: PriorityLevel.HIGH,
+            customerId: actionPayload.customerId ? String(actionPayload.customerId) : null,
+            leadId: actionPayload.leadId ? String(actionPayload.leadId) : null,
+            creatorId: user.id,
+          },
+        });
+        approvalOutcome = { ...approvalOutcome, executedAction: actionKey, taskId: createdTask.id };
+      } else if (actionKey === 'write_customer_memory' && this.memory) {
+        const inputJson = (exec.inputPayloadJson as Record<string, any>) || {};
+        const mem = await this.memory.recordMemory({
+          customerId: actionPayload.customerId ? String(actionPayload.customerId) : undefined,
+          identityId: actionPayload.identityId ? String(actionPayload.identityId) : undefined,
+          channel: String(actionPayload.channel || 'AI_APPROVED'),
+          summary: String(inputJson.text || existingOutput.draftReply || 'Approved customer memory'),
+          createdByAgent: exec.agent?.slug || 'ai-approved',
+          sourceReference: exec.id,
+        });
+        approvalOutcome = { ...approvalOutcome, executedAction: actionKey, memoryEntryId: mem.id };
+      } else {
+        approvalOutcome = {
+          ...approvalOutcome,
+          executedAction: actionKey || 'human_signoff_recorded',
+          authorizedForExecution: true,
+        };
+      }
+    }
+
+    const updatedExec = await this.prisma.$transaction(async (tx) => {
+      await tx.aiApproval.updateMany({
+        where: { executionId },
+        data: {
+          status: approve ? ApprovalStatus.APPROVED : ApprovalStatus.REJECTED,
+          reviewedById: user.id,
+          reviewedAt: new Date(),
+        },
+      });
+
+      const updated = await tx.aiAgentExecution.update({
+        where: { id: executionId },
+        data: {
+          approvalStatus: approve ? ApprovalStatus.APPROVED : ApprovalStatus.REJECTED,
+          status: approve ? AiExecutionStatus.COMPLETED : AiExecutionStatus.BLOCKED_POLICY,
+          approvedById: user.id,
+          approvedAt: new Date(),
+          outputStructuredJson: {
+            ...existingOutput,
+            executedOnApproval: approve,
+            approvalOutcome,
+          } as any,
+        },
+      });
+
+      await tx.auditLog.create({
+        data: {
+          actorUserId: user.id,
+          action: approve ? 'AI_APPROVAL_GRANTED' : 'AI_APPROVAL_REJECTED',
+          entityType: 'AiAgentExecution',
+          entityId: executionId,
+          afterJson: approvalOutcome as any,
+        },
+      });
+
+      return updated;
     });
 
-    return this.prisma.aiAgentExecution.update({
-      where: { id: executionId },
-      data: {
-        approvalStatus: approve ? ApprovalStatus.APPROVED : ApprovalStatus.REJECTED,
-        status: approve ? AiExecutionStatus.COMPLETED : AiExecutionStatus.BLOCKED_POLICY,
-        approvedById: user.id,
-        approvedAt: new Date(),
-      },
-    });
+    return updatedExec;
   }
 
   async listAiApprovals(status?: ApprovalStatus) {
@@ -1208,6 +1332,22 @@ export class AiOrchestratorService {
 export class AiController {
   constructor(private readonly aiService: AiOrchestratorService) {}
 
+  private assertAgentModuleAccess(user: AuthenticatedUser, agentSlug: string) {
+    if (
+      user.roles.includes('SUPER_ADMIN') ||
+      user.roles.includes('COMPANY_OWNER') ||
+      user.permissions.includes('ai_agents:manage')
+    ) {
+      return;
+    }
+    const reqPerms = sharedPolicyGuard.getRequiredPermissionsForAgent(agentSlug);
+    if (reqPerms && !reqPerms.some((p) => user.permissions.includes(p))) {
+      throw new ForbiddenException(
+        `Agent '${agentSlug}' requires one of permissions: ${reqPerms.join(', ')}`,
+      );
+    }
+  }
+
   @Get('agents')
   @RequirePermissions('ai_agents:read')
   listAgents() {
@@ -1222,13 +1362,13 @@ export class AiController {
 
   @Patch('agents/:id')
   @RequirePermissions('ai_agents:manage')
-  updateAgent(@Param('id') id: string, @Body() body: Record<string, any>) {
-    return this.aiService.updateAgentConfig(id, body);
+  updateAgent(@Param('id') id: string, @Body() body: UpdateAgentConfigDto) {
+    return this.aiService.updateAgentConfig(id, body as any);
   }
 
   @Post('agents/:id/pause')
   @RequirePermissions('ai_agents:manage')
-  pauseAgent(@Param('id') id: string, @Body() body?: { reason?: string }) {
+  pauseAgent(@Param('id') id: string, @Body() body: PauseAgentDto) {
     return this.aiService.pauseAgent(id, body?.reason);
   }
 
@@ -1242,9 +1382,11 @@ export class AiController {
   @RequirePermissions('ai_agents:read')
   @ApiOperation({ summary: 'Route business prompt through Central AI Orchestrator to specialized agent' })
   orchestrate(
-    @Body() body: { task: string; payload?: Record<string, any> },
+    @Body() body: OrchestrateAiDto,
     @CurrentUser() user: AuthenticatedUser,
   ) {
+    const targetSlug = this.aiService.resolveOrchestratorTargetSlug(body.task, body.payload);
+    this.assertAgentModuleAccess(user, targetSlug);
     return this.aiService.orchestrate(body.task, body.payload || {}, user.id);
   }
 
@@ -1255,6 +1397,7 @@ export class AiController {
     @Body() body: Record<string, any>,
     @CurrentUser() user: AuthenticatedUser,
   ) {
+    this.assertAgentModuleAccess(user, slug);
     return this.aiService.executeAgent(slug, body, user.id);
   }
 
@@ -1271,7 +1414,7 @@ export class AiController {
   @RequirePermissions('ai_agents:read')
   reviewExecution(
     @Param('id') id: string,
-    @Body() body: { approve: boolean },
+    @Body() body: ReviewAiExecutionDto,
     @CurrentUser() user: AuthenticatedUser,
   ) {
     return this.aiService.reviewExecutionApproval(id, user, Boolean(body.approve));
@@ -1281,7 +1424,7 @@ export class AiController {
   @RequirePermissions('ai_agents:read')
   handoverExecution(
     @Param('id') id: string,
-    @Body() body: { reason?: string },
+    @Body() body: HandoverAiExecutionDto,
     @CurrentUser() user: AuthenticatedUser,
   ) {
     return this.aiService.handoverExecutionToHuman(id, body?.reason, user);
@@ -1302,7 +1445,7 @@ export class AiController {
   @Post('knowledge')
   @RequirePermissions('ai_agents:manage')
   upsertKnowledge(
-    @Body() body: Record<string, any>,
+    @Body() body: UpsertKnowledgeDocDto,
     @CurrentUser() user: AuthenticatedUser,
   ) {
     return this.aiService.upsertKnowledgeDocument(body as any, user.id);
